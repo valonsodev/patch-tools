@@ -7,7 +7,8 @@ import app.morphe.patcher.apk.ApkManifest
 import app.morphe.patcher.dex.DexReadWrite
 import app.morphe.patcher.patch.Patch
 import app.morphe.patcher.patch.patch
-import app.morphe.patcher.patch.rawResourcePatch
+import app.morphe.patcher.patch.decode
+import app.morphe.patcher.patch.resourceFile
 import app.morphe.patcher.util.proxy.mutableTypes.MutableClass
 import com.android.tools.smali.dexlib2.iface.ClassDef
 import com.android.tools.smali.dexlib2.iface.Method
@@ -21,7 +22,10 @@ import dev.valonso.tools.engine.ResourceChange
 import dev.valonso.tools.engine.ResourceChangeKind
 import dev.valonso.tools.engine.method.javaSignature
 import dev.valonso.tools.engine.method.uniqueId
-import dev.valonso.tools.engine.patcher.deletedResourcePaths
+import dev.valonso.tools.engine.patcher.ResourceChangeSet
+import dev.valonso.tools.engine.patcher.ResourcePath
+import dev.valonso.tools.engine.patcher.resourceChanges
+import dev.valonso.tools.engine.patcher.resourceCoder
 import dev.valonso.tools.engine.smali.toHeaderSmaliString
 import dev.valonso.tools.engine.smali.toSmaliString
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -165,62 +169,86 @@ class LoadedApk(
     /**
      * Runs [patches] in one patcher session and collects their bytecode and resource changes.
      *
-     * Both comparisons are independent of patch names, which decide the execution order: the
-     * resources are snapshotted right before the first patch executes, and the bytecode is compared
-     * once every patch has executed and finalized.
+     * Neither comparison depends on patch names, which decide the execution order: the bytecode is
+     * compared once every patch has executed and finalized, and the changed resources are the ones
+     * Morphe tracks for encoding the patched APK, compared with the same resources decoded from the
+     * unpatched APK.
      */
     suspend fun runPatchesAndCollectDiffs(patches: List<Patch>): PatchDiffResult {
         logger.debug { "Running ${patches.size} patch(es) for ${sourceFile.name} and collecting diffs" }
 
-        val snapshotDir = patcherTempPath.resolve("resource_snapshot")
-        val resourceTreeDir = patcherTempPath.resolve("apk")
+        val methodDiffs = mutableMapOf<String, MethodDiff>()
+        val classDiffs = mutableListOf<ClassDiff>()
+        lateinit var patchedResources: Map<ResourcePath, ResourceContent>
 
-        // A raw resource patch makes the patcher extract the resources before any patch executes,
-        // so the snapshot taken before the first patch holds the original files.
-        val extractResourcesPatch = rawResourcePatch("Extract resources for diff collection")
-        var snapshotTaken = false
-
-        return createPatcher().use { patcher ->
-            patcher += patches.toSet() + extractResourcesPatch
-            patcher(
-                onPatchExecuting = {
-                    if (!snapshotTaken) {
-                        snapshotTaken = true
-                        snapshotDir.deleteRecursively()
-                        snapshotDir.parentFile?.mkdirs()
-                        if (resourceTreeDir.exists()) {
-                            resourceTreeDir.copyRecursively(snapshotDir, overwrite = true)
-                        }
+        val resourceChangeSet =
+            createPatcher().use { patcher ->
+                patcher += patches.toSet()
+                patcher().collect { result ->
+                    result.exception?.let { exception ->
+                        logger.warn(exception) { "Exception during unified patch execution" }
+                        throwPatchExecutionFailure(
+                            phase = "patch execution",
+                            patchName = result.patch.name,
+                            exception = exception,
+                        )
                     }
-                },
-            ).collect { result ->
-                result.exception?.let { exception ->
-                    logger.warn(exception) { "Exception during unified patch execution" }
-                    throwPatchExecutionFailure(
-                        phase = "patch execution",
-                        patchName = result.patch.name,
-                        exception = exception,
-                    )
+                }
+
+                collectBytecodeChanges(patcher, methodDiffs, classDiffs)
+                patcher.resourceChanges(packageName).also { changes ->
+                    patchedResources = changes.modified.mapValues { (path, file) -> ResourceContent.read(path, file) }
                 }
             }
 
-            val methodDiffs = mutableMapOf<String, MethodDiff>()
-            val classDiffs = mutableListOf<ClassDiff>()
-            collectBytecodeChanges(patcher, methodDiffs, classDiffs)
+        val resourceChanges =
+            buildResourceChanges(
+                changes = resourceChangeSet,
+                patched = patchedResources,
+                original = readOriginalResources(resourceChangeSet.paths),
+            )
 
-            val resourceChanges =
-                buildResourceChanges(
-                    snapshotDir = snapshotDir,
-                    resourceTreeDir = resourceTreeDir,
-                    deletedResourcePaths = patcher.deletedResourcePaths(),
-                )
-
-            logger.debug {
-                "Finished patch diff. ${methodDiffs.size} method changes, ${classDiffs.size} class changes, " +
-                    "${resourceChanges.size} resource changes."
-            }
-            PatchDiffResult(methodDiffs.values.toList(), classDiffs, resourceChanges)
+        logger.debug {
+            "Finished patch diff. ${methodDiffs.size} method changes, ${classDiffs.size} class changes, " +
+                "${resourceChanges.size} resource changes."
         }
+        return PatchDiffResult(methodDiffs.values.toList(), classDiffs, resourceChanges)
+    }
+
+    /**
+     * Decodes [paths] from the unpatched APK with a patcher of its own, which decodes only what is
+     * requested, and reads them. Resources the APK does not have are left out.
+     */
+    private suspend fun readOriginalResources(paths: Set<ResourcePath>): Map<ResourcePath, ResourceContent> {
+        if (paths.isEmpty()) return emptyMap()
+
+        val originals = mutableMapOf<ResourcePath, ResourceContent>()
+        createPatcher().use { patcher ->
+            val readPatch =
+                patch("Read original resources for diff collection") {
+                    execute {
+                        paths.forEach { path ->
+                            val file =
+                                if (path.packageName == null) {
+                                    resourceFile(path.path)
+                                } else {
+                                    decode(path.path, packageName = path.packageName).firstOrNull()?.let { decoded ->
+                                        patcher.resourceCoder.packageDirectories[path.packageName]?.resolve(decoded)
+                                    }
+                                }
+                            file?.takeIf(File::isFile)?.let { originals[path] = ResourceContent.read(path, it) }
+                        }
+                    }
+                }
+
+            patcher += setOf(readPatch)
+            patcher().collect { result ->
+                result.exception?.let { exception ->
+                    throw IllegalStateException("Failed to read the original resources: ${exception.message}", exception)
+                }
+            }
+        }
+        return originals
     }
 
     suspend fun searchFingerprint(fingerprint: Fingerprint): List<Method> {
@@ -411,105 +439,53 @@ class LoadedApk(
     }
 
     private fun buildResourceChanges(
-        snapshotDir: File,
-        resourceTreeDir: File,
-        deletedResourcePaths: Set<String>,
-    ): List<ResourceChange> {
-        val originalPaths = snapshotDir.collectRelativeFilePaths()
-        val modifiedPaths = resourceTreeDir.collectRelativeFilePaths()
-        val allPaths = (originalPaths + modifiedPaths + deletedResourcePaths).sorted()
+        changes: ResourceChangeSet,
+        patched: Map<ResourcePath, ResourceContent>,
+        original: Map<ResourcePath, ResourceContent>,
+    ): List<ResourceChange> =
+        changes.paths.sortedBy { it.displayPath }.mapNotNull { path ->
+            val originalContent = original[path]
+            val patchedContent = patched[path]
+            val kind =
+                when {
+                    patchedContent == null -> ResourceChangeKind.Deleted.takeIf { originalContent != null }
+                    originalContent == null -> ResourceChangeKind.Added
+                    originalContent.hash == patchedContent.hash -> null
+                    else -> ResourceChangeKind.Modified
+                } ?: return@mapNotNull null
 
-        return buildList {
-            allPaths.forEach { relativePath ->
-                val originalFile = snapshotDir.resolve(relativePath).takeIf(File::exists)
-                val modifiedFile = resourceTreeDir.resolve(relativePath).takeIf(File::exists)
-                val isDeleted = relativePath in deletedResourcePaths || (originalFile != null && modifiedFile == null)
-
-                val change =
-                    when {
-                        isDeleted && originalFile == null -> null
-                        isDeleted ->
-                            createResourceChange(
-                                relativePath = relativePath,
-                                kind = ResourceChangeKind.Deleted,
-                                originalFile = originalFile,
-                                modifiedFile = null,
-                            )
-
-                        originalFile == null && modifiedFile != null ->
-                            createResourceChange(
-                                relativePath = relativePath,
-                                kind = ResourceChangeKind.Added,
-                                originalFile = null,
-                                modifiedFile = modifiedFile,
-                            )
-
-                        originalFile != null && modifiedFile != null -> {
-                            val originalHash = originalFile.sha256()
-                            val modifiedHash = modifiedFile.sha256()
-                            if (originalHash == modifiedHash) {
-                                null
-                            } else {
-                                createResourceChange(
-                                    relativePath = relativePath,
-                                    kind = ResourceChangeKind.Modified,
-                                    originalFile = originalFile,
-                                    modifiedFile = modifiedFile,
-                                    originalHash = originalHash,
-                                    modifiedHash = modifiedHash,
-                                )
-                            }
-                        }
-
-                        else -> null
-                    }
-
-                if (change != null) {
-                    add(change)
-                }
+            if (path.isXml) {
+                ResourceChange(
+                    relativePath = path.displayPath,
+                    kind = kind,
+                    originalContent = originalContent?.text,
+                    modifiedContent = patchedContent?.text,
+                )
+            } else {
+                ResourceChange(
+                    relativePath = path.displayPath,
+                    kind = kind,
+                    originalHash = originalContent?.hash,
+                    modifiedHash = patchedContent?.hash,
+                )
             }
         }
-    }
 
-    private fun createResourceChange(
-        relativePath: String,
-        kind: ResourceChangeKind,
-        originalFile: File?,
-        modifiedFile: File?,
-        originalHash: String? = originalFile?.sha256(),
-        modifiedHash: String? = modifiedFile?.sha256(),
-    ): ResourceChange {
-        val isXml = relativePath.lowercase().endsWith(".xml")
-        return if (isXml) {
-            ResourceChange(
-                relativePath = relativePath,
-                kind = kind,
-                originalContent = originalFile?.readText(Charsets.UTF_8),
-                modifiedContent = modifiedFile?.readText(Charsets.UTF_8),
-            )
-        } else {
-            ResourceChange(
-                relativePath = relativePath,
-                kind = kind,
-                originalHash = originalHash,
-                modifiedHash = modifiedHash,
+    /** A resource read from a working directory, which the patcher deletes once it is closed. */
+    private class ResourceContent(
+        val text: String?,
+        val hash: String,
+    ) {
+        companion object {
+            fun read(
+                path: ResourcePath,
+                file: File,
+            ) = ResourceContent(
+                text = if (path.isXml) file.readText(Charsets.UTF_8) else null,
+                hash = computeContentHash(file),
             )
         }
     }
-
-    private fun File.collectRelativeFilePaths(): Set<String> {
-        if (!exists()) {
-            return emptySet()
-        }
-
-        return walkTopDown()
-            .filter(File::isFile)
-            .map { it.relativeTo(this).invariantSeparatorsPath }
-            .toSet()
-    }
-
-    private fun File.sha256(): String =
-        computeContentHash(this)
 }
 
 private fun buildMethodJavaSignatureIndex(methods: List<Method>): Map<String, Method> =
