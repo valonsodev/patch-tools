@@ -295,7 +295,7 @@ fn handle_xml_event(
         }
         Event::Start(tag) => {
             stack.push(OpenXmlElement {
-                name: xml_name(tag.name().as_ref())?,
+                name: tag.name().as_ref().to_owned(),
                 attrs: parse_xml_tag_attrs(&tag)?,
                 children: Vec::new(),
             });
@@ -305,7 +305,7 @@ fn handle_xml_event(
                 roots,
                 stack,
                 CanonicalXmlNode::Element {
-                    name: xml_name(tag.name().as_ref())?,
+                    name: tag.name().as_ref().to_owned(),
                     attrs: parse_xml_tag_attrs(&tag)?,
                     children: Vec::new(),
                 },
@@ -313,19 +313,19 @@ fn handle_xml_event(
         }
         Event::End(tag) => close_xml_element(tag.name().as_ref(), roots, stack)?,
         Event::Text(text) => {
-            let text = String::from_utf8_lossy(text.as_ref());
-            push_xml_text(roots, stack, text.as_ref());
+            let text = text.as_ref();
+            push_xml_text(roots, stack, text);
         }
         Event::CData(text) => {
-            let text = String::from_utf8_lossy(text.as_ref());
-            push_xml_text(roots, stack, text.as_ref());
+            let text = text.as_ref();
+            push_xml_text(roots, stack, text);
         }
         Event::Comment(comment) => {
             push_xml_node(
                 roots,
                 stack,
                 CanonicalXmlNode::Comment(
-                    String::from_utf8_lossy(comment.as_ref()).trim().to_owned(),
+                    comment.as_ref().trim().to_owned(),
                 ),
             );
         }
@@ -335,7 +335,7 @@ fn handle_xml_event(
                 stack,
                 format!(
                     "<!DOCTYPE {}>",
-                    String::from_utf8_lossy(doc_type.as_ref()).trim()
+                    doc_type.as_ref().trim()
                 ),
             );
         }
@@ -345,12 +345,12 @@ fn handle_xml_event(
                 stack,
                 format!(
                     "<?{}?>",
-                    String::from_utf8_lossy(instruction.as_ref()).trim()
+                    instruction.as_ref().trim()
                 ),
             );
         }
         Event::GeneralRef(reference) => {
-            let text = format!("&{};", String::from_utf8_lossy(reference.as_ref()));
+            let text = format!("&{};", reference.as_ref());
             push_xml_text(roots, stack, &text);
         }
         Event::Eof => return Some(false),
@@ -364,30 +364,29 @@ fn parse_xml_decl_attrs(decl: &quick_xml::events::BytesDecl<'_>) -> Vec<(String,
     if let Ok(version) = decl.version() {
         attrs.push((
             "version".to_owned(),
-            String::from_utf8_lossy(&version).into_owned(),
+            version.into_owned(),
         ));
     }
     if let Some(Ok(encoding)) = decl.encoding() {
         attrs.push((
             "encoding".to_owned(),
-            String::from_utf8_lossy(&encoding).into_owned(),
+            encoding.into_owned(),
         ));
     }
     if let Some(Ok(standalone)) = decl.standalone() {
         attrs.push((
             "standalone".to_owned(),
-            String::from_utf8_lossy(&standalone).into_owned(),
+            standalone.into_owned(),
         ));
     }
     attrs
 }
 
 fn close_xml_element(
-    name: &[u8],
+    name: &str,
     roots: &mut Vec<CanonicalXmlNode>,
     stack: &mut Vec<OpenXmlElement>,
 ) -> Option<()> {
-    let name = xml_name(name)?;
     let element = stack.pop()?;
     if element.name != name {
         return None;
@@ -404,18 +403,14 @@ fn close_xml_element(
     Some(())
 }
 
-fn xml_name(raw: &[u8]) -> Option<String> {
-    Some(std::str::from_utf8(raw).ok()?.to_owned())
-}
-
 fn parse_xml_tag_attrs(tag: &BytesStart<'_>) -> Option<Vec<(String, String)>> {
     let mut attrs = Vec::new();
 
     for attr in tag.attributes().with_checks(false) {
         let attr = attr.ok()?;
         attrs.push((
-            xml_name(attr.key.as_ref())?,
-            String::from_utf8_lossy(attr.value.as_ref()).into_owned(),
+            attr.key.as_ref().to_owned(),
+            attr.value.as_ref().to_owned(),
         ));
     }
 

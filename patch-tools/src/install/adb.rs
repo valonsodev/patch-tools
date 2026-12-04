@@ -30,14 +30,14 @@ impl AdbClient for RealAdbClient {
     }
 
     fn current_user(&mut self, serial: &str) -> Result<u32> {
-        let mut device = self
+        let device = self
             .server
             .get_device_by_name(serial)
             .with_context(|| format!("failed to connect to adb device `{serial}`"))?;
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let exit_status = device
-            .shell_command(&"am get-current-user", Some(&mut stdout), Some(&mut stderr))
+            .shell_command("am get-current-user", Some(&mut stdout), Some(&mut stderr))
             .with_context(|| format!("failed to run `am get-current-user` on `{serial}`"))?;
 
         let stdout = String::from_utf8_lossy(&stdout).into_owned();
@@ -65,7 +65,7 @@ impl AdbClient for RealAdbClient {
     }
 
     fn install(&mut self, serial: &str, apk_path: &Path, user: u32) -> Result<()> {
-        let mut device = self
+        let device = self
             .server
             .get_device_by_name(serial)
             .with_context(|| format!("failed to connect to adb device `{serial}`"))?;

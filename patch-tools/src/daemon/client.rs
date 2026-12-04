@@ -3,15 +3,13 @@ use crate::types::{CommonFingerprintTargetSelector, DaemonRequest, DaemonRespons
 use anyhow::{Context, Result};
 use interprocess::local_socket::{
     GenericFilePath, ToFsName,
-    tokio::{RecvHalf, SendHalf, Stream, prelude::*},
+    tokio::{Stream, prelude::*},
 };
 use std::path::Path;
-use tokio::io::BufReader;
 
 /// Thin local-socket client that connects to the morphe-daemon.
 pub struct DaemonClient {
-    reader: BufReader<RecvHalf>,
-    writer: SendHalf,
+    stream: Stream,
 }
 
 /// Generate an async client method that forwards to `DaemonRequest::$req(...)` via `self.send`.
@@ -40,11 +38,7 @@ impl DaemonClient {
             )
         })?;
 
-        let (reader, writer) = stream.split();
-        Ok(Self {
-            reader: BufReader::new(reader),
-            writer,
-        })
+        Ok(Self { stream })
     }
 
     client_method!(load_apk(path: &str) => load_apk);
@@ -60,8 +54,11 @@ impl DaemonClient {
     client_method!(stop() => stop);
 
     async fn send(&mut self, request: DaemonRequest) -> Result<DaemonResponse> {
-        daemon::write_request(&mut self.writer, &request).await?;
-        daemon::read_response(&mut self.reader)
+        // `&Stream` implements `AsyncRead` and `AsyncWrite`; frames are
+        // length-prefixed, so no read buffering is needed.
+        let mut stream = &self.stream;
+        daemon::write_request(&mut stream, &request).await?;
+        daemon::read_response(&mut stream)
             .await?
             .context("daemon closed connection before sending a response")
     }

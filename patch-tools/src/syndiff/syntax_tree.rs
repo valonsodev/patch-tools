@@ -470,14 +470,14 @@ fn collect_child_nodes<'tree>(
     options: BuildTreeOptions,
 ) -> Vec<tree_sitter::Node<'tree>> {
     let child_count = ts_node.child_count();
-    let skip_first = usize::from(delimiters[0].is_some());
-    let skip_last = usize::from(delimiters[1].is_some());
+    let skip_first = u32::from(delimiters[0].is_some());
+    let skip_last = u32::from(delimiters[1].is_some());
 
     let end = child_count.saturating_sub(skip_last);
-    let mut children = Vec::with_capacity(end.saturating_sub(skip_first));
+    let mut children = Vec::with_capacity(end.saturating_sub(skip_first) as usize);
 
     for index in skip_first..end {
-        let Some(child) = ts_node.child(u32::try_from(index).expect("child index overflow")) else {
+        let Some(child) = ts_node.child(index) else {
             continue;
         };
 
@@ -506,11 +506,7 @@ fn detect_node_delimiters<'a>(
     if remaining_children >= 2
         && let (Some(first_child), Some(last_child)) = (
             ts_node.child(0),
-            ts_node.child(
-                (remaining_children - 1)
-                    .try_into()
-                    .expect("child index overflow"),
-            ),
+            ts_node.child(remaining_children - 1),
         )
         && first_child.start_byte() == ts_node.start_byte()
         && last_child.end_byte() == ts_node.end_byte()
@@ -523,7 +519,7 @@ fn detect_node_delimiters<'a>(
         remaining_children -= 2;
     }
 
-    (delimiters, remaining_children)
+    (delimiters, remaining_children as usize)
 }
 
 fn infer_leaf_hint<'a>(

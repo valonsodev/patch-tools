@@ -69,7 +69,7 @@ fn tag_child_sort_key<'a>(node: tree_sitter::Node<'_>, source: &'a str) -> (u8, 
 
 fn attribute_name<'a>(node: tree_sitter::Node<'_>, source: &'a str) -> Option<&'a str> {
     (0..node.child_count()).find_map(|index| {
-        let child = node.child(u32::try_from(index).expect("child index overflow"))?;
+        let child = node.child(index)?;
         (child.kind() == "Name")
             .then(|| source.get(child.byte_range()))
             .flatten()

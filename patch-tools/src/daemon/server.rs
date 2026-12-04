@@ -119,7 +119,8 @@ async fn handle_connection(
     engine_tx: &EngineHandle,
     shutdown: CancellationToken,
 ) -> Result<()> {
-    let (mut reader, mut writer) = stream.split();
+    // `&Stream` implements `AsyncRead` and `AsyncWrite`, so no split is needed.
+    let (mut reader, mut writer) = (&stream, &stream);
 
     loop {
         let request = tokio::select! {

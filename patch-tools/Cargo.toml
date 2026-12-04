@@ -16,7 +16,7 @@ tokio = { version = "1", features = [
     "time",
 ] }
 anyhow = "1"
-prost = "0.14.3"
+prost = "0.14.6"
 tempfile = "3.27.0"
 libc = "0.2"
 interprocess = { version = "2", features = ["tokio"] }
@@ -24,27 +24,27 @@ clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 owo-colors = "4"
 supports-color = "3"
-similar = "3.0.0"
+similar = "3.2.1"
 nucleo-matcher = "0.3.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tokio-util = { version = "0.7", features = ["rt"] }
-itertools = "0.14"
+itertools = "0.15"
 rayon = "1"
-tree-sitter = "0.26.8"
+tree-sitter = "0.27.2"
 tree-sitter-smali = { version = "0.1.3", package = "tree-sitter-smali-valonsodev" }
-heapless = "0.9.2"
-rustc-hash = "2.1.2"
+heapless = "0.9.4"
+rustc-hash = "2.1.3"
 strsim = "0.11.1"
 tree-sitter-xml = "0.7.0"
-adb_client = "3.2.0"
-quick-xml = "0.39.2"
-zstd = { version = "0.13", default-features = false }
+adb_client = "4.0.1"
+quick-xml = "0.42.0"
+zstd = { version = "0.14", default-features = false }
 
 [build-dependencies]
-prost-build = "0.14.3"
-toml = "1.1.2"
-zstd = { version = "0.13", default-features = false }
+prost-build = "0.14.6"
+toml = "1.2.3"
+zstd = { version = "0.14", default-features = false }
 
 [lints.clippy]
 pedantic = "warn"
