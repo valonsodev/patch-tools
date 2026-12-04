@@ -281,7 +281,7 @@ fn render_grouped_result(result: &EngineResult, fmt: &dyn Formatter) -> RenderOu
         }
         engine_result::Kind::BytecodeDiffResult(payload) => render_bytecode_diff(payload, fmt),
         engine_result::Kind::ResourcePatchResult(payload)
-            if payload.resource_changes.is_empty() =>
+            if !payload.resource_changes.iter().any(is_visible_resource_change) =>
         {
             return render_empty_resource_changes(fmt);
         }
@@ -415,7 +415,11 @@ fn render_resource_patch(
     let mut output = RenderOutput::default();
     let is_md = fmt.is_markdown();
 
-    for change in &payload.resource_changes {
+    for change in payload
+        .resource_changes
+        .iter()
+        .filter(|change| is_visible_resource_change(change))
+    {
         let kind = resource_change_kind_label(change);
         if is_md {
             output.push_stdout(format!("#### `{}` ({})\n\n", change.relative_path, kind));
@@ -430,6 +434,19 @@ fn render_resource_patch(
     }
 
     output
+}
+
+/// Whether a change is more than an XML file written out again without changing what it holds.
+fn is_visible_resource_change(change: &crate::types::ResourceChangeDto) -> bool {
+    match (
+        change.original_content.as_deref(),
+        change.modified_content.as_deref(),
+    ) {
+        (Some(original), Some(modified)) if diff::is_xml_path(&change.relative_path) => {
+            !diff::xml_equivalent(original, modified)
+        }
+        _ => true,
+    }
 }
 
 fn render_resource_change_content(

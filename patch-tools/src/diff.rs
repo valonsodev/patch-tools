@@ -197,6 +197,18 @@ fn render_xml_diff_inner(original: &str, modified: &str, mode: RenderMode) -> St
     }
 }
 
+/// Whether two XML documents are the same once canonicalized, as [`render_xml_diff`] compares them.
+/// A document a patch only opened and saved is written out again with other formatting.
+pub fn xml_equivalent(original: &str, modified: &str) -> bool {
+    match (
+        normalize_xml_for_diff(original),
+        normalize_xml_for_diff(modified),
+    ) {
+        (Some(original), Some(modified)) => original == modified,
+        _ => false,
+    }
+}
+
 pub fn is_xml_path(path: &str) -> bool {
     Path::new(path)
         .extension()
@@ -368,10 +380,9 @@ fn parse_xml_decl_attrs(decl: &quick_xml::events::BytesDecl<'_>) -> Vec<(String,
         ));
     }
     if let Some(Ok(encoding)) = decl.encoding() {
-        attrs.push((
-            "encoding".to_owned(),
-            encoding.into_owned(),
-        ));
+        // Encoding names are case-insensitive, and decoders and serializers spell them differently
+        // (ARSCLib writes `utf-8`, the JDK writes `UTF-8`).
+        attrs.push(("encoding".to_owned(), encoding.to_ascii_lowercase()));
     }
     if let Some(Ok(standalone)) = decl.standalone() {
         attrs.push((
