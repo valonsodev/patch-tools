@@ -3,6 +3,7 @@ package dev.valonso.tools.engine.apk
 import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.Patcher
 import app.morphe.patcher.PatcherConfig
+import app.morphe.patcher.currentPatcherVersion
 import app.morphe.patcher.apk.ApkManifest
 import app.morphe.patcher.dex.DexReadWrite
 import app.morphe.patcher.patch.Patch
@@ -295,6 +296,9 @@ class LoadedApk(
             PatcherConfig(
                 apkFile = workingFile,
                 temporaryFilesPath = temporaryFilesPath,
+                // Scripts are written against this Morphe version, so they get its behavior, such as
+                // decoding only the resources patches request, as a patch bundle built for it would.
+                targetPatcherVersion = currentPatcherVersion,
                 obbFiles = obbFiles,
             ),
         )
