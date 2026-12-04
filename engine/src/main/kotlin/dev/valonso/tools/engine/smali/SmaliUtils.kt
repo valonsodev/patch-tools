@@ -7,27 +7,11 @@ import com.android.tools.smali.baksmali.Adaptors.MethodItem
 import com.android.tools.smali.baksmali.Adaptors.RegisterFormatter
 import com.android.tools.smali.baksmali.BaksmaliOptions
 import com.android.tools.smali.baksmali.formatter.BaksmaliWriter
-import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.iface.ClassDef
 import com.android.tools.smali.dexlib2.iface.Method
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction
-import com.android.tools.smali.dexlib2.util.TypeUtils
+import com.android.tools.smali.dexlib2.util.MethodUtil
 import java.io.StringWriter
-
-fun MethodDefinition.getParameterRegisterCount(): Int {
-    var parameterRegisterCount = 0
-    if (!AccessFlags.STATIC.isSet(method.accessFlags)) {
-        parameterRegisterCount++
-    }
-    for (parameter in methodParameters) {
-        val type = parameter.type
-        parameterRegisterCount++
-        if (TypeUtils.isWideType(type)) {
-            parameterRegisterCount++
-        }
-    }
-    return parameterRegisterCount
-}
 
 fun ClassDef.toClassDefinition(): ClassDefinition = ClassDefinition(BaksmaliOptions(), this)
 
@@ -58,7 +42,7 @@ fun Method.toMethodDefinition(classDef: ClassDef): MethodDefinition? {
         RegisterFormatter(
             methodDefinition.classDef.options,
             methodDefinition.methodImpl.registerCount,
-            methodDefinition.getParameterRegisterCount(),
+            MethodUtil.getParameterRegisterCount(this),
         )
     return methodDefinition
 }

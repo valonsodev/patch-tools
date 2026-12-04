@@ -143,11 +143,6 @@ data class MatchedMethod(
     val parameters: List<String>,
 )
 
-data class BytecodeDiffResult(
-    val methodDiffs: List<MethodDiff>,
-    val classDiffs: List<ClassDiff>,
-)
-
 data class PatchDiffResult(
     val methodDiffs: List<MethodDiff>,
     val classDiffs: List<ClassDiff>,

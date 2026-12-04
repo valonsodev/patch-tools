@@ -1,23 +1,17 @@
 package dev.valonso.tools.engine.apk
 
 import app.morphe.patcher.Fingerprint
-import app.morphe.patcher.PackageMetadata
 import app.morphe.patcher.Patcher
 import app.morphe.patcher.PatcherConfig
+import app.morphe.patcher.apk.ApkManifest
 import app.morphe.patcher.dex.DexReadWrite
-import app.morphe.patcher.patch.BytecodePatch
-import app.morphe.patcher.patch.BytecodePatchContext
 import app.morphe.patcher.patch.Patch
-import app.morphe.patcher.patch.ResourcePatch
-import app.morphe.patcher.patch.bytecodePatch
+import app.morphe.patcher.patch.patch
 import app.morphe.patcher.patch.rawResourcePatch
-import app.morphe.patcher.patch.resourcePatch
-import app.morphe.patcher.resource.ResourceMode
 import app.morphe.patcher.util.proxy.mutableTypes.MutableClass
 import com.android.tools.smali.dexlib2.iface.ClassDef
 import com.android.tools.smali.dexlib2.iface.Method
 import dev.valonso.tools.engine.ApkIdentity
-import dev.valonso.tools.engine.BytecodeDiffResult
 import dev.valonso.tools.engine.ClassChangeKind
 import dev.valonso.tools.engine.ClassDiff
 import dev.valonso.tools.engine.MethodChangeKind
@@ -40,22 +34,12 @@ class LoadedApk(
     val sourceFile: File,
     val workingFile: File,
     private val temporaryInputPath: File?,
+    private val obbFiles: Map<String, File>,
     patcherTemporaryFilesPath: File,
     val contentHash: String,
 ) {
     companion object {
         private val logger = KotlinLogging.logger("LoadedApk")
-
-        /**
-         * Apktool resource decoding inside [Patcher] construction is not thread-safe.
-         * Serialize all Patcher creation to avoid CharsetDecoder state corruption.
-         */
-        private val patcherCreationLock = Any()
-
-        private fun createPatcher(config: PatcherConfig): Patcher =
-            synchronized(patcherCreationLock) {
-                Patcher(config)
-            }
 
         fun computeContentHash(sourceFile: File): String =
             MessageDigest
@@ -85,6 +69,7 @@ class LoadedApk(
                     sourceFile = preparedInput.sourceFile,
                     workingFile = preparedInput.workingFile,
                     temporaryInputPath = preparedInput.temporaryInputPath,
+                    obbFiles = preparedInput.obbFiles,
                     patcherTemporaryFilesPath = patcherTemporaryFilesPath,
                     contentHash = contentHash,
                 )
@@ -95,9 +80,9 @@ class LoadedApk(
         }
     }
 
-    var packageMetadata: PackageMetadata
-    var patcher: Patcher
-    var patcherTempPath: File
+    val packageName: String
+    val versionName: String
+    private val patcherTempPath: File
     private val classList: List<ClassDef>
     val classes: List<ClassDef>
         get() = classList
@@ -111,7 +96,7 @@ class LoadedApk(
     private val methodsByJavaSignature: Map<String, Method>
 
     val friendlyName: String
-        get() = "${this.packageMetadata.packageName} / ${this.packageMetadata.versionName}"
+        get() = "$packageName / $versionName"
 
     private val _id: String by lazy {
         MessageDigest
@@ -127,30 +112,29 @@ class LoadedApk(
             ApkIdentity(
                 id = id,
                 sourceFilePath = sourceFile.absolutePath,
-                packageName = packageMetadata.packageName,
-                packageVersion = packageMetadata.versionName,
+                packageName = packageName,
+                packageVersion = versionName,
             )
 
     init {
-        //        setLogLevel(logger, Level.OFF)
         logger.info { "Initializing LoadedApk from ${this.sourceFile.absolutePath}" }
         if (this.workingFile != this.sourceFile) {
             logger.info { "Using merged working APK at ${this.workingFile.absolutePath}" }
         }
         this.patcherTempPath = File(patcherTemporaryFilesPath, UUID.randomUUID().toString())
         logger.debug { "Patcher temporary files path: ${this.patcherTempPath.absolutePath}" }
-        this.patcher = createPatcher()
-        logger.info { "Patcher initialized" }
-        this.packageMetadata = this.patcher.context.packageMetadata
-        logger.info {
-            "Package metadata: ${this.packageMetadata.packageName}/${this.packageMetadata.versionName}"
-        }
+
+        val manifest = ApkManifest.of(this.workingFile)
+        packageName = manifest.packageName
+        versionName = manifest.versionName.orEmpty()
+        logger.info { "Package metadata: $packageName/$versionName" }
 
         classList =
             DexReadWrite
                 .readMultidexFileFromZip(
                     this.workingFile,
                     this.patcherTempPath.resolve("engine-dex-load"),
+                    inMemory = true,
                 ).dexFile
                 .classes
                 .toList()
@@ -178,160 +162,65 @@ class LoadedApk(
         return method.toSmaliString(classDef)
     }
 
+    /**
+     * Runs [patches] in one patcher session and collects their bytecode and resource changes.
+     *
+     * Both comparisons are independent of patch names, which decide the execution order: the
+     * resources are snapshotted right before the first patch executes, and the bytecode is compared
+     * once every patch has executed and finalized.
+     */
     suspend fun runPatchesAndCollectDiffs(patches: List<Patch>): PatchDiffResult {
         logger.debug { "Running ${patches.size} patch(es) for ${sourceFile.name} and collecting diffs" }
 
-        val methodDiffs = mutableMapOf<String, MethodDiff>()
-        val classDiffs = mutableListOf<ClassDiff>()
-        val originalClassesByType = classesByType
         val snapshotDir = patcherTempPath.resolve("resource_snapshot")
         val resourceTreeDir = patcherTempPath.resolve("apk")
 
-        val comparisonPatch =
-            bytecodePatch("\u0000. Comparison patch for diff collection") {
-                execute { /* empty — real work happens in finalize */ }
-                finalize {
-                    collectBytecodeChanges(originalClassesByType, methodDiffs, classDiffs)
-                }
-            }
+        // A raw resource patch makes the patcher extract the resources before any patch executes,
+        // so the snapshot taken before the first patch holds the original files.
+        val extractResourcesPatch = rawResourcePatch("Extract resources for diff collection")
+        var snapshotTaken = false
 
-        val snapshotPatch =
-            rawResourcePatch("\u0000. Snapshot APK resources before patch execution") {
-                execute {
-                    snapshotDir.deleteRecursively()
-                    snapshotDir.parentFile?.mkdirs()
-                    if (resourceTreeDir.exists()) {
-                        resourceTreeDir.copyRecursively(snapshotDir, overwrite = true)
+        return createPatcher().use { patcher ->
+            patcher += patches.toSet() + extractResourcesPatch
+            patcher(
+                onPatchExecuting = {
+                    if (!snapshotTaken) {
+                        snapshotTaken = true
+                        snapshotDir.deleteRecursively()
+                        snapshotDir.parentFile?.mkdirs()
+                        if (resourceTreeDir.exists()) {
+                            resourceTreeDir.copyRecursively(snapshotDir, overwrite = true)
+                        }
                     }
-                }
-            }
-
-        resetPatcher()
-
-        val patchesToRun = patches.toMutableSet()
-        patchesToRun += comparisonPatch
-        patchesToRun += snapshotPatch
-        patcher += patchesToRun
-        patcher().collect { result ->
-            result.exception?.let { exception ->
-                logger.warn(exception) { "Exception during unified patch execution" }
-                throwPatchExecutionFailure(
-                    phase = "patch execution",
-                    patchName = result.patch.name,
-                    exception = exception,
-                )
-            }
-        }
-
-        val resourceMode =
-            if (patches.any { it is ResourcePatch }) ResourceMode.FULL else ResourceMode.RAW_ONLY
-        val deletedResourcePaths = patcher.deletedResourcePaths(resourceMode)
-        val resourceChanges =
-            buildResourceChanges(
-                snapshotDir = snapshotDir,
-                resourceTreeDir = resourceTreeDir,
-                deletedResourcePaths = deletedResourcePaths,
-            )
-
-        logger.debug {
-            "Finished patch diff. ${methodDiffs.size} method changes, ${classDiffs.size} class changes, " +
-                "${resourceChanges.size} resource changes."
-        }
-        return PatchDiffResult(methodDiffs.values.toList(), classDiffs, resourceChanges)
-    }
-
-    /**
-     * Runs a bytecode patch and collects all changes: modified, added, and deleted methods,
-     * plus class-level structural changes (fields, interfaces, superclass, access flags).
-     *
-     * Comparison runs in the finalize phase so it captures changes made by both
-     * the patch's execute and finalize blocks.
-     */
-    suspend fun runBytecodePatchesAndDiff(patches: List<BytecodePatch>): BytecodeDiffResult {
-        logger.debug { "Running ${patches.size} bytecode patch(es) and diffing methods" }
-
-        val methodDiffs = mutableMapOf<String, MethodDiff>()
-        val classDiffs = mutableListOf<ClassDiff>()
-        val originalClassesByType = classesByType
-
-        // Named \u0000 so it executes FIRST — its finalize then runs LAST (reverse order),
-        // capturing changes from all other patches' execute AND finalize blocks.
-        val comparisonPatch =
-            bytecodePatch("\u0000. Comparison patch for diff collection") {
-                execute { /* empty — real work happens in finalize */ }
-                finalize {
-                    collectBytecodeChanges(originalClassesByType, methodDiffs, classDiffs)
-                }
-            }
-
-        resetPatcher()
-
-        patcher.use {
-            patcher += (patches.toSet() + comparisonPatch)
-            patcher().collect { result ->
+                },
+            ).collect { result ->
                 result.exception?.let { exception ->
-                    logger.warn(exception) { "Exception during bytecode patch execution in diff iteration" }
+                    logger.warn(exception) { "Exception during unified patch execution" }
                     throwPatchExecutionFailure(
-                        phase = "bytecode diff execution",
+                        phase = "patch execution",
                         patchName = result.patch.name,
                         exception = exception,
                     )
                 }
             }
-        }
 
-        logger.debug {
-            "Finished bytecode diff. ${methodDiffs.size} method changes, ${classDiffs.size} class changes."
-        }
-        return BytecodeDiffResult(methodDiffs.values.toList(), classDiffs)
-    }
+            val methodDiffs = mutableMapOf<String, MethodDiff>()
+            val classDiffs = mutableListOf<ClassDiff>()
+            collectBytecodeChanges(patcher, methodDiffs, classDiffs)
 
-    suspend fun runResourcePatchesAndCompare(patches: List<ResourcePatch>): List<ResourceChange> {
-        logger.debug { "Running ${patches.size} resource patch(es) for ${sourceFile.name}" }
-
-        val snapshotDir = patcherTempPath.resolve("resource_snapshot")
-        val resourceTreeDir = patcherTempPath.resolve("apk")
-        val snapshotPatch =
-            resourcePatch("\uFFFF. Snapshot decoded resources before ResourcePatch execution") {
-                execute {
-                    snapshotDir.deleteRecursively()
-                    snapshotDir.parentFile?.mkdirs()
-                    if (resourceTreeDir.exists()) {
-                        resourceTreeDir.copyRecursively(snapshotDir, overwrite = true)
-                    }
-                }
-            }
-
-        val wrappedPatches =
-            patches.map { patchCopy ->
-                resourcePatch(patchCopy.name, patchCopy.description, patchCopy.default) {
-                    dependsOn(snapshotPatch)
-                    dependsOn(*patchCopy.dependencies.toTypedArray())
-                    execute { patchCopy.execute(this) }
-                    finalize { patchCopy.finalize(this) }
-                }
-            }
-
-        resetPatcher()
-
-        patcher += wrappedPatches.toSet()
-        patcher().collect { result ->
-            result.exception?.let { exception ->
-                logger.warn(exception) { "Exception during resource patch execution" }
-                throwPatchExecutionFailure(
-                    phase = "resource execution",
-                    patchName = result.patch.name,
-                    exception = exception,
+            val resourceChanges =
+                buildResourceChanges(
+                    snapshotDir = snapshotDir,
+                    resourceTreeDir = resourceTreeDir,
+                    deletedResourcePaths = patcher.deletedResourcePaths(),
                 )
-            }
-        }
 
-        val deletedResourcePaths = patcher.deletedResourcePaths(ResourceMode.FULL)
-        return buildResourceChanges(
-            snapshotDir = snapshotDir,
-            resourceTreeDir = resourceTreeDir,
-            deletedResourcePaths = deletedResourcePaths,
-        )
+            logger.debug {
+                "Finished patch diff. ${methodDiffs.size} method changes, ${classDiffs.size} class changes, " +
+                    "${resourceChanges.size} resource changes."
+            }
+            PatchDiffResult(methodDiffs.values.toList(), classDiffs, resourceChanges)
+        }
     }
 
     suspend fun searchFingerprint(fingerprint: Fingerprint): List<Method> {
@@ -339,10 +228,28 @@ class LoadedApk(
         val matches = mutableListOf<Method>()
         val foundMethodIds = mutableSetOf<String>()
 
-        searchFingerprintSinglePass(fingerprint) { method ->
-            if (foundMethodIds.add(method.uniqueId)) {
-                matches += method
+        try {
+            val searchPatch =
+                patch("Temporary patch for exhaustive fingerprint search") {
+                    execute {
+                        fingerprint.matchAllOrNull()?.forEach { match ->
+                            if (foundMethodIds.add(match.method.uniqueId)) {
+                                matches += match.method
+                            }
+                        }
+                    }
+                }
+
+            createPatcher().use { patcher ->
+                patcher += setOf(searchPatch)
+                patcher().collect { result ->
+                    result.exception?.let {
+                        logger.warn(it) { "Exception during single-pass fingerprint search" }
+                    }
+                }
             }
+        } finally {
+            fingerprint.clearMatch()
         }
 
         logger.debug {
@@ -351,57 +258,20 @@ class LoadedApk(
         return matches
     }
 
-    private suspend fun searchFingerprintSinglePass(
-        fingerprint: Fingerprint,
-        onMatch: (Method) -> Unit,
-    ) {
-        resetPatcher()
-        try {
-            val searchPatch =
-                bytecodePatch("Temporary patch for exhaustive fingerprint search") {
-                    execute {
-                        fingerprint.matchAllOrNull()?.forEach { match ->
-                            onMatch(match.method)
-                        }
-                    }
-                }
-
-            patcher += setOf(searchPatch)
-            patcher().collect { result ->
-                result.exception?.let {
-                    logger.warn(it) { "Exception during single-pass fingerprint search" }
-                }
-            }
-        } finally {
-            fingerprint.clearMatch()
-        }
-    }
-
-    fun resetPatcher() {
-        logger.debug { "Resetting patcher state for ${sourceFile.name}" }
-        this.patcher.close()
-        this.patcher = createPatcher()
-    }
-
-    fun createIsolatedPatcher(temporaryFilesPath: File): Patcher =
-        Companion.createPatcher(
+    /**
+     * Creates a patcher for this APK. Every patcher session starts from the unpatched APK, and the
+     * caller closes the patcher once done with it.
+     */
+    fun createPatcher(temporaryFilesPath: File = patcherTempPath): Patcher =
+        Patcher(
             PatcherConfig(
                 apkFile = workingFile,
                 temporaryFilesPath = temporaryFilesPath,
-            ),
-        )
-
-    private fun createPatcher(): Patcher =
-        Companion.createPatcher(
-            PatcherConfig(
-                apkFile = this.workingFile,
-                temporaryFilesPath = this.patcherTempPath,
+                obbFiles = obbFiles,
             ),
         )
 
     fun dispose() {
-        runCatching { patcher.close() }
-            .onFailure { logger.warn(it) { "Failed to close patcher for ${sourceFile.absolutePath}" } }
         runCatching { patcherTempPath.deleteRecursively() }
             .onFailure { logger.warn(it) { "Failed to delete patcher temp path ${patcherTempPath.absolutePath}" } }
         temporaryInputPath?.let { tempInputPath ->
@@ -428,23 +298,27 @@ class LoadedApk(
     }
 
     /**
-     * Core bytecode comparison logic, called from within a BytecodePatchContext (finalize block).
-     * Iterates all classes to detect:
+     * Compares the classes of a patcher whose patches have all executed and finalized against the
+     * original classes, detecting:
      * - Modified methods (smali changed)
      * - Added methods (present in mutated class but not original)
      * - Deleted methods (present in original but not mutated class)
      * - New extension classes (no original counterpart)
      * - Class-level structural changes (fields, interfaces, superclass, access flags)
      */
-    private fun BytecodePatchContext.collectBytecodeChanges(
-        originalClassesByType: Map<String, ClassDef>,
+    private fun collectBytecodeChanges(
+        patcher: Patcher,
         methodDiffs: MutableMap<String, MethodDiff>,
         classDiffs: MutableList<ClassDiff>,
     ) {
-        classDefForEach { classDef ->
-            if (classDef !is MutableClass) return@classDefForEach
+        val bytecode = patcher.context.bytecodeContext
+        // Still pending means no patch used the bytecode, so there is nothing to compare.
+        if (bytecode.decodeOnFirstUse) return
 
-            val originalClass = originalClassesByType[classDef.type]
+        bytecode.patchClasses.forEach { classDef ->
+            if (classDef !is MutableClass) return@forEach
+
+            val originalClass = classesByType[classDef.type]
 
             if (originalClass != null) {
                 // Existing class that was proxied — compare methods bidirectionally

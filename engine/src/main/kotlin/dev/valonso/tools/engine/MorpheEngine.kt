@@ -2,7 +2,6 @@ package dev.valonso.tools.engine
 
 import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.apk.ApkUtils.KeyStoreDetails
-import app.morphe.patcher.apk.ApkUtils.applyTo
 import app.morphe.patcher.apk.ApkUtils.signApk
 import app.morphe.patcher.patch.BytecodePatch
 import app.morphe.patcher.patch.Patch
@@ -383,18 +382,14 @@ internal suspend fun savePatchedApk(
 ): File =
     withContext(Dispatchers.IO) {
         val outputFile = resolveOutputFile(apk, patchLabel)
-        val workingRoot =
+        val patcherTempDir =
             File(System.getProperty("java.io.tmpdir"))
                 .resolve("patch-tools")
                 .resolve("patched-apk-builds")
                 .resolve(UUID.randomUUID().toString())
-                .apply { mkdirs() }
 
         try {
-            val patcherTempDir = workingRoot.resolve("patcher")
-            val unsignedApk = workingRoot.resolve("unsigned.apk")
-
-            apk.createIsolatedPatcher(patcherTempDir).use { patcher ->
+            apk.createPatcher(patcherTempDir).use { patcher ->
                 patcher += patches.toSet()
                 patcher().collect { patchResult ->
                     patchResult.exception?.let { exception ->
@@ -406,26 +401,24 @@ internal suspend fun savePatchedApk(
                     }
                 }
 
-                apk.workingFile.copyTo(unsignedApk, overwrite = true)
-                val patcherResult = patcher.get()
-                patcherResult.applyTo(unsignedApk)
+                outputFile.parentFile?.mkdirs()
+                patcher.writeApk(outputFile)
             }
-
-            if (outputFile.exists()) {
-                outputFile.delete()
-            }
-            outputFile.parentFile?.mkdirs()
 
             signApk(
-                unsignedApk,
+                outputFile,
                 outputFile,
                 SIGNER_NAME,
                 signingKeyStoreDetails(),
             )
             logger.info { "Saved patched APK to ${outputFile.absolutePath}" }
             outputFile
+        } catch (exception: Exception) {
+            // Never leave an unsigned or partially written APK behind.
+            outputFile.delete()
+            throw exception
         } finally {
-            workingRoot.deleteRecursively()
+            patcherTempDir.deleteRecursively()
         }
     }
 
@@ -457,7 +450,7 @@ private fun resolveOutputFile(
             .resolve("exported-apks")
             .apply { mkdirs() }
 
-    val versionSegment = sanitizeFileNameSegment(apk.packageMetadata.versionName.ifBlank { "patched" })
+    val versionSegment = sanitizeFileNameSegment(apk.versionName.ifBlank { "patched" })
     val patchSegment = sanitizeFileNameSegment(patchLabel).takeIf(String::isNotBlank)
     val suffix = patchSegment?.let { "-$it" }.orEmpty()
     val fileName = "${apk.sourceFile.nameWithoutExtension}-Morphe-$versionSegment$suffix.apk"

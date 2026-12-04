@@ -9,6 +9,8 @@ internal data class PreparedApkInput(
     val sourceFile: File,
     val workingFile: File,
     val temporaryInputPath: File?,
+    /** OBB files a bundle carries, by name, for patches that read them. */
+    val obbFiles: Map<String, File> = emptyMap(),
 )
 
 internal object ApkInputSupport {
@@ -42,25 +44,26 @@ internal object ApkInputSupport {
         val temporaryInputPath =
             File(temporaryRoot, "morphe-bundle-${UUID.randomUUID()}")
                 .apply { mkdirs() }
-        val mergedApk = temporaryInputPath.resolve("${sourceFile.nameWithoutExtension}.apk")
 
-        try {
-            logger.info {
-                "Preparing bundle input ${sourceFile.absolutePath} via morphe-patcher ApkMerger into ${mergedApk.absolutePath}"
+        val mergedBundle =
+            try {
+                logger.info {
+                    "Preparing bundle input ${sourceFile.absolutePath} via morphe-patcher ApkMerger in ${temporaryInputPath.absolutePath}"
+                }
+                ApkMerger().mergeBundle(sourceFile, temporaryInputPath)
+            } catch (exception: Exception) {
+                temporaryInputPath.deleteRecursively()
+                throw IllegalStateException(
+                    "Failed to prepare Android package input ${sourceFile.name}: ${exception.message}",
+                    exception,
+                )
             }
-            ApkMerger().merge(sourceFile, mergedApk)
-        } catch (exception: Exception) {
-            temporaryInputPath.deleteRecursively()
-            throw IllegalStateException(
-                "Failed to prepare Android package input ${sourceFile.name}: ${exception.message}",
-                exception,
-            )
-        }
 
         return PreparedApkInput(
             sourceFile = sourceFile,
-            workingFile = mergedApk,
+            workingFile = mergedBundle.apk,
             temporaryInputPath = temporaryInputPath,
+            obbFiles = mergedBundle.obbFiles,
         )
     }
 }
