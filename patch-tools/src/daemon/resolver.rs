@@ -36,15 +36,8 @@ pub fn resolve_apk_selector(
         let identity = &apk.identity;
         let package = identity.package_name.as_str();
         let version = identity.package_version.as_str();
-        let selectors = [
-            format!("{package} / {version}"),
-            format!("{package}/{version}"),
-            format!("{package}@{version}"),
-            format!("{package}:{version}"),
-            format!("{package} {version}"),
-        ];
 
-        if selectors.iter().any(|selector| selector == normalized) {
+        if matches_package_version(package, version, normalized) {
             exact_matches.push((apk_id.clone(), apk_display_name(identity)));
         } else if package == normalized {
             package_matches.push((apk_id.clone(), apk_display_name(identity)));
@@ -117,6 +110,17 @@ fn available_apk_labels(state: &StateView<'_>) -> String {
 
 pub fn apk_display_name(identity: &ApkIdentity) -> String {
     format!("{} / {}", identity.package_name, identity.package_version)
+}
+
+/// True if `candidate` is `"<package><sep><version>"` for any accepted separator,
+/// without allocating a candidate string per separator.
+fn matches_package_version(package: &str, version: &str, candidate: &str) -> bool {
+    let Some(rest) = candidate.strip_prefix(package) else {
+        return false;
+    };
+    [" / ", "/", "@", ":", " "]
+        .iter()
+        .any(|sep| rest.strip_prefix(sep) == Some(version))
 }
 
 /// Accepts a `unique_id` or `java_signature`.

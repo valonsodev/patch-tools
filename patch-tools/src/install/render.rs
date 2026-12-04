@@ -1,6 +1,7 @@
-use super::summary::{InstallResult, InstallSummary};
+use super::summary::InstallSummary;
 use crate::cli::OutputFormat;
 use crate::output::style;
+use crate::saved_apk::Outcome;
 
 pub(super) fn print_install_summary(format: OutputFormat, summary: &InstallSummary) {
     match format {
@@ -36,7 +37,7 @@ fn print_install_summary_markdown(summary: &InstallSummary) {
                 continue;
             }
             None => {
-                if let Some(path) = apk.saved_apk_path.as_deref() {
+                if let Some(path) = apk.path.as_deref() {
                     let item = apk.item_id.as_deref().unwrap_or("unknown item");
                     println!("- **Saved**: `{path}`");
                     println!("- **Item**: `{item}`");
@@ -44,14 +45,14 @@ fn print_install_summary_markdown(summary: &InstallSummary) {
             }
         }
 
-        match &apk.install_result {
-            InstallResult::NotAttempted => {
+        match &apk.outcome {
+            Outcome::NotAttempted => {
                 println!("- **Install**: not attempted");
             }
-            InstallResult::Succeeded(message) => {
+            Outcome::Succeeded(message) => {
                 println!("- **Install**: {message}");
             }
-            InstallResult::Failed(error) => {
+            Outcome::Failed(error) => {
                 println!("```text\nInstall failed: {error}\n```");
             }
         }
@@ -91,20 +92,20 @@ fn print_install_summary_human(summary: &InstallSummary) {
             continue;
         }
 
-        if let Some(path) = apk.saved_apk_path.as_deref() {
+        if let Some(path) = apk.path.as_deref() {
             let item = apk.item_id.as_deref().unwrap_or("unknown item");
             println!("  {} {}", style::dimmed("saved:"), path);
             println!("  {} {}", style::dimmed("item:"), item);
         }
 
-        match &apk.install_result {
-            InstallResult::NotAttempted => {
+        match &apk.outcome {
+            Outcome::NotAttempted => {
                 println!("  {}", style::warning("install not attempted"));
             }
-            InstallResult::Succeeded(message) => {
+            Outcome::Succeeded(message) => {
                 println!("  {} {}", style::success("install:"), message);
             }
-            InstallResult::Failed(error) => {
+            Outcome::Failed(error) => {
                 println!("  {}", style::error("install failed:"));
                 for line in error.lines() {
                     println!("    {line}");

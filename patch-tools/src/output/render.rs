@@ -174,10 +174,6 @@ fn render_fingerprint_result(
             "Generated {} fingerprint(s), ranked from best to worst. Review and adapt them — prefer candidates anchored on stable signals (strings, literals, opcodes, signatures, structure) over minified or obfuscated member names. If none avoid obfuscated names, surface that to the user instead of relying on unstable references.\n\n",
             payload.fingerprints.len()
         ));
-        for (index, fingerprint) in payload.fingerprints.iter().enumerate() {
-            output.push_stdout(fmt.heading(3, &format!("Fingerprint {}", index + 1)));
-            output.push_stdout(fmt.code_block("kotlin", &fingerprint.morphe_code));
-        }
     } else {
         output.push_stdout(format!(
             "{}\n\n",
@@ -186,10 +182,10 @@ fn render_fingerprint_result(
                 payload.fingerprints.len()
             ))
         ));
-        for (index, fingerprint) in payload.fingerprints.iter().enumerate() {
-            output.push_stdout(format!("{}\n", style::cyan(&format!("#{}", index + 1))));
-            output.push_stdout(fmt.code_block("", &fingerprint.morphe_code));
-        }
+    }
+
+    for (index, fingerprint) in payload.fingerprints.iter().enumerate() {
+        output.push_stdout(fmt.numbered_fingerprint(index + 1, &fingerprint.morphe_code));
     }
 
     output
@@ -218,10 +214,6 @@ fn render_common_fingerprint_result(
             "\nGenerated {} common fingerprint(s). Each result uniquely targets the selected method in every APK.\n\n",
             payload.fingerprints.len()
         ));
-        for (index, fingerprint) in payload.fingerprints.iter().enumerate() {
-            output.push_stdout(fmt.heading(3, &format!("Fingerprint {}", index + 1)));
-            output.push_stdout(fmt.code_block("kotlin", &fingerprint.morphe_code));
-        }
     } else {
         output.push_stdout(format!("{}\n", style::bold("Common fingerprints")));
         for target in &payload.targets {
@@ -241,10 +233,10 @@ fn render_common_fingerprint_result(
                 payload.fingerprints.len()
             ))
         ));
-        for (index, fingerprint) in payload.fingerprints.iter().enumerate() {
-            output.push_stdout(format!("{}\n", style::cyan(&format!("#{}", index + 1))));
-            output.push_stdout(fmt.code_block("", &fingerprint.morphe_code));
-        }
+    }
+
+    for (index, fingerprint) in payload.fingerprints.iter().enumerate() {
+        output.push_stdout(fmt.numbered_fingerprint(index + 1, &fingerprint.morphe_code));
     }
 
     output
@@ -261,7 +253,7 @@ fn render_search_result(
         output.push_stdout(fmt.heading(2, "Search results"));
     }
     for (apk_label, methods) in &payload.results {
-        let shown = methods.items.len() as u32;
+        let shown = u32::try_from(methods.items.len()).unwrap_or(u32::MAX);
         let remaining = methods.total.saturating_sub(shown);
         if is_md {
             output.push_stdout(fmt.heading(3, &format!("APK {apk_label}")));

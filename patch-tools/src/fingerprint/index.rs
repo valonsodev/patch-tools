@@ -16,7 +16,6 @@ pub(crate) struct MethodEntry {
     pub signature: MethodSignatureDto,
     pub instructions: Vec<InstructionFeature>,
     pub general_features: HashSet<GeneralFeatureKey>,
-    pub instruction_token_set: HashSet<InstructionToken>,
     pub instruction_token_positions: HashMap<InstructionToken, Vec<u32>>,
 }
 
@@ -89,7 +88,6 @@ pub fn build_index(methods: Vec<MethodData>) -> FingerprintIndex {
             signature,
             instructions: features.instructions,
             general_features,
-            instruction_token_set: positions_map.keys().cloned().collect(),
             instruction_token_positions: positions_map,
         });
     }
@@ -102,7 +100,7 @@ pub fn build_index(methods: Vec<MethodData>) -> FingerprintIndex {
         for key in &method.general_features {
             general_posting.entry(key.clone()).or_default().push(idx);
         }
-        for token in &method.instruction_token_set {
+        for token in method.instruction_token_positions.keys() {
             instruction_posting
                 .entry(token.clone())
                 .or_default()

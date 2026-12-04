@@ -8,6 +8,7 @@ mod install;
 mod morphe_render;
 mod output;
 mod save;
+mod saved_apk;
 mod search;
 mod syndiff;
 mod types;

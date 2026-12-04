@@ -5,10 +5,14 @@ pub mod runtime;
 pub mod server;
 
 use crate::types::{DaemonRequest, DaemonResponse};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use prost::Message;
 use std::io::ErrorKind;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// Upper bound on a single framed protobuf message. Guards against a malformed
+/// or hostile peer forcing a multi-gigabyte allocation from the length prefix.
+const MAX_FRAME_LEN: usize = 256 * 1024 * 1024;
 
 pub async fn read_request<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<DaemonRequest>> {
     let Some(bytes) = read_frame(reader).await? else {
@@ -54,6 +58,10 @@ async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Vec<u
         Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(None),
         Err(error) => return Err(error).context("failed to read protobuf frame length"),
     };
+    ensure!(
+        frame_len <= MAX_FRAME_LEN,
+        "protobuf frame length {frame_len} exceeds maximum {MAX_FRAME_LEN}"
+    );
 
     let mut bytes = vec![0; frame_len];
     reader

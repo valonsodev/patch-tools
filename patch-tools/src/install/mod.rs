@@ -4,8 +4,9 @@ mod summary;
 
 use self::adb::{AdbClient, RealAdbClient, resolve_device};
 use self::render::print_install_summary;
-use self::summary::{InstallResult, InstallSummary, execution_saved_apks};
+use self::summary::InstallSummary;
 use crate::cli::OutputFormat;
+use crate::saved_apk::{self, Outcome};
 use crate::types::{DaemonResponse, EngineEvent, daemon_response, engine_event};
 use anyhow::{Result, bail};
 use std::path::Path;
@@ -15,7 +16,7 @@ pub fn run_post_execute_install(
     resolved_device: &str,
     execute_response: &DaemonResponse,
 ) -> Result<()> {
-    let saved_apks = execution_saved_apks(execute_response)?;
+    let saved_apks = saved_apk::collect_saved_apks(execute_response, "install")?;
     let mut summary = InstallSummary::from_saved_apks(saved_apks);
 
     if let Err(error) = assess_execute_response_for_install(execute_response) {
@@ -79,16 +80,16 @@ fn install_saved_apks<C: AdbClient>(
     summary: &mut InstallSummary,
 ) {
     for result in &mut summary.apks {
-        let Some(saved_apk_path) = result.saved_apk_path.as_deref() else {
+        let Some(saved_apk_path) = result.path.as_deref() else {
             continue;
         };
         if result.save_error.is_some() {
             continue;
         }
 
-        result.install_result = match adb.install(device, Path::new(saved_apk_path), current_user) {
-            Ok(()) => InstallResult::Succeeded(format!("installed for user {current_user}")),
-            Err(error) => InstallResult::Failed(format!("{error:#}")),
+        result.outcome = match adb.install(device, Path::new(saved_apk_path), current_user) {
+            Ok(()) => Outcome::Succeeded(format!("installed for user {current_user}")),
+            Err(error) => Outcome::Failed(format!("{error:#}")),
         };
     }
 }

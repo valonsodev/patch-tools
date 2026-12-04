@@ -1,6 +1,7 @@
 use crate::cli::OutputFormat;
 use crate::output::style;
-use crate::types::{DaemonResponse, EngineEvent, daemon_response, engine_event};
+use crate::saved_apk::{self, Outcome, SavedApk};
+use crate::types::DaemonResponse;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
@@ -37,7 +38,7 @@ pub fn run_post_execute_save(
         target: target.clone(),
         ..SaveSummary::default()
     };
-    let saved_apks = match collect_saved_apks(execute_response) {
+    let saved_apks = match saved_apk::collect_saved_apks(execute_response, "save") {
         Ok(saved_apks) => saved_apks,
         Err(error) => {
             return Err(fail_save(format, &mut summary, error.to_string()));
@@ -54,11 +55,7 @@ pub fn run_post_execute_save(
     }
 
     if let SaveTarget::File(path) = target {
-        let successful = summary
-            .apks
-            .iter()
-            .filter(|a| a.source_path.is_some())
-            .count();
+        let successful = summary.apks.iter().filter(|a| a.path.is_some()).count();
         if successful > 1 {
             return Err(fail_save(
                 format,
@@ -80,6 +77,20 @@ pub fn run_post_execute_save(
     Ok(())
 }
 
+impl SaveSummary {
+    fn has_failures(&self) -> bool {
+        saved_apk::has_failures(&self.apks, self.workflow_error.as_deref())
+    }
+
+    fn success_count(&self) -> usize {
+        saved_apk::success_count(&self.apks)
+    }
+
+    fn failure_count(&self) -> usize {
+        saved_apk::failure_count(&self.apks)
+    }
+}
+
 fn is_directory_like(path: &Path) -> bool {
     if path.is_dir() {
         return true;
@@ -88,24 +99,9 @@ fn is_directory_like(path: &Path) -> bool {
     as_str.ends_with('/') || as_str.ends_with(std::path::MAIN_SEPARATOR)
 }
 
-fn collect_saved_apks(response: &DaemonResponse) -> Result<Vec<ApkSaveResult>> {
-    match response.kind_ref()? {
-        daemon_response::Kind::ExecutionResult(payload) => Ok(payload
-            .events
-            .iter()
-            .filter_map(ApkSaveResult::from_save_event)
-            .collect()),
-        daemon_response::Kind::Error(payload) => bail!(
-            "failed to read execute response for save: {}",
-            payload.message
-        ),
-        _ => bail!("unexpected daemon response while reading execute result for save"),
-    }
-}
-
 fn copy_saved_apks(target: &SaveTarget, summary: &mut SaveSummary) {
     for result in &mut summary.apks {
-        let Some(source) = result.source_path.as_deref() else {
+        let Some(source) = result.path.as_deref() else {
             continue;
         };
         if result.save_error.is_some() {
@@ -115,7 +111,7 @@ fn copy_saved_apks(target: &SaveTarget, summary: &mut SaveSummary) {
         let target_path = match target {
             SaveTarget::Directory(dir) => {
                 let Some(file_name) = Path::new(source).file_name() else {
-                    result.copy_result = CopyResult::Failed(format!(
+                    result.outcome = Outcome::Failed(format!(
                         "source path `{source}` has no file name component"
                     ));
                     continue;
@@ -125,9 +121,9 @@ fn copy_saved_apks(target: &SaveTarget, summary: &mut SaveSummary) {
             SaveTarget::File(path) => path.clone(),
         };
 
-        result.copy_result = match std::fs::copy(source, &target_path) {
-            Ok(_) => CopyResult::Succeeded(target_path.display().to_string()),
-            Err(error) => CopyResult::Failed(format!("{error:#}")),
+        result.outcome = match std::fs::copy(source, &target_path) {
+            Ok(_) => Outcome::Succeeded(target_path.display().to_string()),
+            Err(error) => Outcome::Failed(format!("{error:#}")),
         };
     }
 }
@@ -170,74 +166,8 @@ impl Default for SaveTarget {
 #[derive(Default)]
 struct SaveSummary {
     target: SaveTarget,
-    apks: Vec<ApkSaveResult>,
+    apks: Vec<SavedApk>,
     workflow_error: Option<String>,
-}
-
-impl SaveSummary {
-    fn has_failures(&self) -> bool {
-        self.workflow_error.is_some() || self.apks.iter().any(ApkSaveResult::has_failure)
-    }
-
-    fn success_count(&self) -> usize {
-        self.apks
-            .iter()
-            .filter(|apk| matches!(apk.copy_result, CopyResult::Succeeded(_)))
-            .count()
-    }
-
-    fn failure_count(&self) -> usize {
-        self.apks.iter().filter(|apk| apk.has_failure()).count()
-    }
-}
-
-struct ApkSaveResult {
-    apk_id: String,
-    apk_label: String,
-    item_id: Option<String>,
-    source_path: Option<String>,
-    save_error: Option<String>,
-    copy_result: CopyResult,
-}
-
-impl ApkSaveResult {
-    fn from_save_event(event: &EngineEvent) -> Option<Self> {
-        match event.kind_ref() {
-            engine_event::Kind::PatchedApkSaved(payload) => Some(Self {
-                apk_label: payload
-                    .apk_label
-                    .clone()
-                    .unwrap_or_else(|| payload.apk_id.clone()),
-                apk_id: payload.apk_id.clone(),
-                item_id: payload.item_id.clone(),
-                source_path: Some(payload.apk_path.clone()),
-                save_error: None,
-                copy_result: CopyResult::NotAttempted,
-            }),
-            engine_event::Kind::PatchedApkSaveFailed(payload) => Some(Self {
-                apk_label: payload
-                    .apk_label
-                    .clone()
-                    .unwrap_or_else(|| payload.apk_id.clone()),
-                apk_id: payload.apk_id.clone(),
-                item_id: payload.item_id.clone(),
-                source_path: None,
-                save_error: Some(payload.error.clone()),
-                copy_result: CopyResult::NotAttempted,
-            }),
-            _ => None,
-        }
-    }
-
-    fn has_failure(&self) -> bool {
-        self.save_error.is_some() || matches!(self.copy_result, CopyResult::Failed(_))
-    }
-}
-
-enum CopyResult {
-    NotAttempted,
-    Succeeded(String),
-    Failed(String),
 }
 
 fn print_save_summary(format: OutputFormat, summary: &SaveSummary) {
@@ -271,16 +201,16 @@ fn print_save_summary_markdown(summary: &SaveSummary) {
             continue;
         }
 
-        if let Some(source) = apk.source_path.as_deref() {
+        if let Some(source) = apk.path.as_deref() {
             let item = apk.item_id.as_deref().unwrap_or("unknown item");
             println!("- **Source**: `{source}`");
             println!("- **Item**: `{item}`");
         }
 
-        match &apk.copy_result {
-            CopyResult::NotAttempted => println!("- **Copy**: not attempted"),
-            CopyResult::Succeeded(target) => println!("- **Saved**: `{target}`"),
-            CopyResult::Failed(error) => println!("```text\nCopy failed: {error}\n```"),
+        match &apk.outcome {
+            Outcome::NotAttempted => println!("- **Copy**: not attempted"),
+            Outcome::Succeeded(target) => println!("- **Saved**: `{target}`"),
+            Outcome::Failed(error) => println!("```text\nCopy failed: {error}\n```"),
         }
     }
 }
@@ -318,20 +248,20 @@ fn print_save_summary_human(summary: &SaveSummary) {
             continue;
         }
 
-        if let Some(source) = apk.source_path.as_deref() {
+        if let Some(source) = apk.path.as_deref() {
             let item = apk.item_id.as_deref().unwrap_or("unknown item");
             println!("  {} {}", style::dimmed("source:"), source);
             println!("  {} {}", style::dimmed("item:"), item);
         }
 
-        match &apk.copy_result {
-            CopyResult::NotAttempted => {
+        match &apk.outcome {
+            Outcome::NotAttempted => {
                 println!("  {}", style::warning("copy not attempted"));
             }
-            CopyResult::Succeeded(target) => {
+            Outcome::Succeeded(target) => {
                 println!("  {} {}", style::success("saved:"), target);
             }
-            CopyResult::Failed(error) => {
+            Outcome::Failed(error) => {
                 println!("  {}", style::error("copy failed:"));
                 for line in error.lines() {
                     println!("    {line}");

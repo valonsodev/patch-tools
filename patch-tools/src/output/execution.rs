@@ -331,7 +331,7 @@ fn render_fingerprint_matches(
             ));
         }
     }
-    let shown = payload.methods.len() as u32;
+    let shown = u32::try_from(payload.methods.len()).unwrap_or(u32::MAX);
     if payload.total_matches > shown {
         let remaining = payload.total_matches - shown;
         if is_md {

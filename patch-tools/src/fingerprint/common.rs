@@ -1,21 +1,14 @@
 use crate::morphe_render::to_morphe_code_string;
 use crate::types::{InstructionFeature, MethodFingerprintDto};
 use anyhow::{Result, bail};
-use itertools::Itertools;
-use rayon::prelude::*;
-use std::collections::HashSet;
 
-use super::candidates::{
-    Candidate, SemanticFingerprint, SignatureCombo, build_fingerprint, to_semantic,
-};
+use super::candidates::{SemanticFingerprint, SignatureCombo};
+use super::driver::{FingerprintSearch, MAX_EMITTED_FINGERPRINTS, SearchStrategy};
 use super::index::{FingerprintIndex, MethodEntry};
 use super::stability::sort_fingerprints;
 use super::tokens::feature_to_token;
 use super::uniqueness::is_unique;
 use super::variants::expand_variants;
-
-const MAX_EMITTED_FINGERPRINTS: usize = 5000;
-const FINGERPRINT_BATCH_SIZE: usize = 4096;
 
 struct CommonSearchTarget<'a> {
     index: &'a FingerprintIndex,
@@ -43,14 +36,15 @@ pub fn generate_common<'a>(
         bail!("common-fingerprint requires at least 2 APK/method pairs");
     }
 
-    let mut search = CommonFingerprintSearch::new(resolved);
-    for total_size in 1..=search.max_total_size() {
-        if search.collect_total_size(total_size) {
-            break;
-        }
-    }
+    let sig_combos = common_signature_combinations(&resolved);
+    let sorted_instructions = common_instruction_bases(&resolved);
+    let search = FingerprintSearch::new(
+        CommonTargets { targets: resolved },
+        sig_combos,
+        sorted_instructions,
+    );
 
-    let mut results = search.into_results();
+    let mut results = search.run();
     if results.is_empty() {
         bail!(
             "Could not find a common fingerprint that uniquely identifies the selected method in every APK."
@@ -67,143 +61,21 @@ pub fn generate_common<'a>(
     Ok(results)
 }
 
-struct CommonFingerprintSearch<'a> {
+/// Distinguishes the selected method from every other method in each target
+/// APK simultaneously, keeping only instruction variants shared by all targets.
+struct CommonTargets<'a> {
     targets: Vec<CommonSearchTarget<'a>>,
-    sig_combos: Vec<SignatureCombo>,
-    sorted_instructions: Vec<InstructionFeature>,
-    seen: HashSet<SemanticFingerprint>,
-    results: Vec<MethodFingerprintDto>,
-    batch: Vec<Candidate>,
 }
 
-impl<'a> CommonFingerprintSearch<'a> {
-    fn new(targets: Vec<CommonSearchTarget<'a>>) -> Self {
-        let sig_combos = common_signature_combinations(&targets);
-        let sorted_instructions = common_instruction_bases(&targets);
-        Self {
-            targets,
-            sig_combos,
-            sorted_instructions,
-            seen: HashSet::new(),
-            results: Vec::new(),
-            batch: Vec::with_capacity(FINGERPRINT_BATCH_SIZE),
-        }
+impl SearchStrategy for CommonTargets<'_> {
+    fn variant_accepted(&self, variant: &[InstructionFeature]) -> bool {
+        variant_is_common(&self.targets, variant)
     }
 
-    fn max_total_size(&self) -> usize {
-        let max_general = self
-            .sig_combos
+    fn is_unique(&self, semantic: &SemanticFingerprint) -> bool {
+        self.targets
             .iter()
-            .map(SignatureCombo::size)
-            .max()
-            .unwrap_or(0);
-        max_general + self.sorted_instructions.len()
-    }
-
-    fn collect_total_size(&mut self, total_size: usize) -> bool {
-        for combo_idx in 0..self.sig_combos.len() {
-            let sig_combo = self.sig_combos[combo_idx].clone();
-            let Some(instr_size) = total_size.checked_sub(sig_combo.size()) else {
-                continue;
-            };
-            if instr_size > self.sorted_instructions.len() {
-                continue;
-            }
-
-            if self.collect_instruction_size(total_size, combo_idx, &sig_combo, instr_size) {
-                return true;
-            }
-        }
-
-        self.flush_batch();
-        self.results.len() >= MAX_EMITTED_FINGERPRINTS
-    }
-
-    fn collect_instruction_size(
-        &mut self,
-        total_size: usize,
-        combo_idx: usize,
-        sig_combo: &SignatureCombo,
-        instr_size: usize,
-    ) -> bool {
-        let sorted_instructions = self.sorted_instructions.clone();
-        let effective_rt = sig_combo.effective_return_type();
-        let instr_combos: Box<dyn Iterator<Item = Vec<&InstructionFeature>>> = if instr_size == 0 {
-            Box::new(std::iter::once(Vec::new()))
-        } else {
-            Box::new(sorted_instructions.iter().combinations(instr_size))
-        };
-
-        for mut instr_combo in instr_combos {
-            instr_combo.sort_by_key(|f| f.index);
-            if self.collect_variants(
-                total_size,
-                combo_idx,
-                sig_combo,
-                effective_rt.as_deref(),
-                &instr_combo,
-            ) {
-                return true;
-            }
-        }
-
-        false
-    }
-
-    fn collect_variants(
-        &mut self,
-        total_size: usize,
-        combo_idx: usize,
-        sig_combo: &SignatureCombo,
-        effective_rt: Option<&str>,
-        instr_combo: &[&InstructionFeature],
-    ) -> bool {
-        for variant in expand_variants(instr_combo) {
-            if !variant_is_common(&self.targets, &variant) {
-                continue;
-            }
-
-            let semantic = to_semantic(
-                effective_rt,
-                sig_combo.access_flags,
-                sig_combo.parameters.as_deref(),
-                &variant,
-            );
-
-            if !self.seen.insert(semantic.clone()) {
-                continue;
-            }
-
-            self.batch.push(Candidate {
-                semantic,
-                combo_idx,
-                effective_rt: effective_rt.map(str::to_owned),
-                variant,
-            });
-
-            if self.batch.len() >= FINGERPRINT_BATCH_SIZE {
-                self.flush_batch();
-                if total_size > 1 && self.results.len() >= MAX_EMITTED_FINGERPRINTS {
-                    return true;
-                }
-            }
-        }
-
-        false
-    }
-
-    fn flush_batch(&mut self) {
-        flush_common_batch(
-            &mut self.batch,
-            &self.targets,
-            &self.sig_combos,
-            &mut self.results,
-        );
-    }
-
-    fn into_results(mut self) -> Vec<MethodFingerprintDto> {
-        self.flush_batch();
-        self.results
+            .all(|target| is_unique(target.index, semantic, target.target_idx, None))
     }
 }
 
@@ -294,35 +166,6 @@ fn variant_is_common(targets: &[CommonSearchTarget<'_>], variant: &[InstructionF
     targets.iter().all(|target| {
         tokens
             .iter()
-            .all(|token| target.source.instruction_token_set.contains(token))
+            .all(|token| target.source.instruction_token_positions.contains_key(token))
     })
-}
-
-fn flush_common_batch(
-    batch: &mut Vec<Candidate>,
-    targets: &[CommonSearchTarget<'_>],
-    sig_combos: &[SignatureCombo],
-    results: &mut Vec<MethodFingerprintDto>,
-) {
-    if batch.is_empty() {
-        return;
-    }
-
-    let candidates = std::mem::take(batch);
-    let unique = candidates
-        .into_par_iter()
-        .filter(|candidate| {
-            targets
-                .iter()
-                .all(|target| is_unique(target.index, &candidate.semantic, target.target_idx, None))
-        })
-        .collect::<Vec<_>>();
-
-    for candidate in unique {
-        results.push(build_fingerprint(
-            &sig_combos[candidate.combo_idx],
-            candidate.effective_rt.as_ref(),
-            candidate.variant,
-        ));
-    }
 }

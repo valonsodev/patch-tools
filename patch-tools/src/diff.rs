@@ -573,11 +573,11 @@ fn render_semantic_diff(
                     );
                     SemanticLine {
                         line: line.to_owned(),
-                        segments: segments.clone(),
+                        active: !segments.is_empty(),
+                        segments,
                         tag: ChangeTag::Delete,
                         old_line_number: Some(line_idx + 1),
                         new_line_number: None,
-                        active: !segments.is_empty(),
                     }
                 }
                 ChangeTag::Insert => {
@@ -591,11 +591,11 @@ fn render_semantic_diff(
                     );
                     SemanticLine {
                         line: line.to_owned(),
-                        segments: segments.clone(),
+                        active: !segments.is_empty(),
+                        segments,
                         tag: ChangeTag::Insert,
                         old_line_number: None,
                         new_line_number: Some(line_idx + 1),
-                        active: !segments.is_empty(),
                     }
                 }
                 ChangeTag::Equal => SemanticLine {
@@ -625,7 +625,6 @@ fn render_semantic_diff(
         options.mode,
         width,
         options.show_line_numbers,
-        options.merge_mode,
         options.structural_only,
     );
 
@@ -729,13 +728,10 @@ fn collapse_semantic_replacements(
     mode: RenderMode,
     width: usize,
     show_line_numbers: bool,
-    merge_mode: SegmentMergeMode,
     structural_only: Option<fn(&str) -> bool>,
 ) -> Vec<RenderedLine> {
     let mut rendered = Vec::with_capacity(lines.len());
     let mut index = 0;
-
-    let _ = merge_mode;
 
     while index < lines.len() {
         if lines[index].tag != ChangeTag::Equal {
@@ -827,7 +823,7 @@ fn collapse_replacement_block(
         .iter()
         .enumerate()
         .filter_map(|(index, line)| {
-            if let Some(rendered) = paired_deletes[index].clone() {
+            if let Some(rendered) = paired_deletes[index].take() {
                 return Some(rendered);
             }
             if line.tag == ChangeTag::Insert && paired_inserts[index] {
@@ -869,7 +865,7 @@ fn render_semantic_line(
     show_line_numbers: bool,
 ) -> RenderedLine {
     let text = match line.tag {
-        ChangeTag::Equal => render_plain_text(&line.line, mode),
+        ChangeTag::Equal => line.line.clone(),
         ChangeTag::Delete | ChangeTag::Insert => {
             highlight_line(&line.line, &line.segments, line.tag, mode)
         }
@@ -906,9 +902,12 @@ fn combine_semantic_replacement(
     // line — the old line's content is fully reproduced as inserted context.
     if !deleted.active {
         let inserted_contexts = line_context_segments(&inserted.line, &inserted.segments);
-        let joined_context: String = inserted_contexts.concat();
-        let strip_ws = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
-        if strip_ws(&joined_context) == strip_ws(&deleted.line) {
+        let context_chars = inserted_contexts
+            .iter()
+            .flat_map(|part| part.chars())
+            .filter(|c| !c.is_whitespace());
+        let deleted_chars = deleted.line.chars().filter(|c| !c.is_whitespace());
+        if context_chars.eq(deleted_chars) {
             let text = highlight_line(&inserted.line, &inserted.segments, ChangeTag::Insert, mode);
             return Some(RenderedLine {
                 text: maybe_prefix_line_numbers(
@@ -945,7 +944,7 @@ fn combine_semantic_replacement(
     let mut text = String::new();
 
     for (index, context) in deleted_contexts.iter().enumerate() {
-        text.push_str(&render_plain_text(context, mode));
+        text.push_str(context);
 
         let Some((deleted_chunk, inserted_chunk)) =
             deleted_chunks.get(index).zip(inserted_chunks.get(index))
@@ -981,10 +980,6 @@ fn line_spans(text: &str) -> Vec<Range<usize>> {
         let end = start + line.len();
         spans.push(start..line_content_end(start, line));
         start = end;
-    }
-
-    if !text.is_empty() && !text.ends_with('\n') {
-        return spans;
     }
 
     spans
@@ -1101,14 +1096,14 @@ fn highlight_line(
     mode: RenderMode,
 ) -> String {
     if segments.is_empty() {
-        return render_plain_text(line, mode);
+        return line.to_owned();
     }
 
     let mut out = String::new();
     let mut cursor = 0;
 
     for segment in segments {
-        out.push_str(&render_plain_text(&line[cursor..segment.start], mode));
+        out.push_str(&line[cursor..segment.start]);
 
         let highlighted = &line[segment.clone()];
         out.push_str(&render_diff_chunk(highlighted, tag, mode));
@@ -1116,7 +1111,7 @@ fn highlight_line(
         cursor = segment.end;
     }
 
-    out.push_str(&render_plain_text(&line[cursor..], mode));
+    out.push_str(&line[cursor..]);
     out
 }
 
@@ -1167,11 +1162,6 @@ fn active_change_groups(lines: &[RenderedLine], context_lines: usize) -> Vec<Ran
     }
 
     groups
-}
-
-fn render_plain_text(text: &str, mode: RenderMode) -> String {
-    let _ = mode;
-    text.to_owned()
 }
 
 fn line_number_width(original: &str, modified: &str) -> usize {

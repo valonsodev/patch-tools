@@ -418,7 +418,7 @@ internal suspend fun savePatchedApk(
                 unsignedApk,
                 outputFile,
                 SIGNER_NAME,
-                signingKeyStoreDetails(outputFile),
+                signingKeyStoreDetails(),
             )
             logger.info { "Saved patched APK to ${outputFile.absolutePath}" }
             outputFile
@@ -427,17 +427,22 @@ internal suspend fun savePatchedApk(
         }
     }
 
-private fun signingKeyStoreDetails(outputFile: File): KeyStoreDetails {
-    val parent = outputFile.parentFile ?: error("Output file must have a parent directory")
-    parent.mkdirs()
-    val keyStoreFile = parent.resolve("${outputFile.nameWithoutExtension}.keystore")
-
-    return KeyStoreDetails(
-        keyStore = keyStoreFile,
+private fun signingKeyStoreDetails(): KeyStoreDetails =
+    KeyStoreDetails(
+        keyStore = signingKeyStoreFile(),
         keyStorePassword = null,
         alias = MORPHE_KEY_ALIAS,
         password = MORPHE_KEY_PASSWORD,
     )
+
+// One shared keystore, or Android rejects updates over a differently-signed
+// install. Mirrors morphe-desktop's `~/morphe/morphe.keystore`; MORPHE_KEYSTORE
+// overrides to match an existing morphe-desktop install exactly.
+private fun signingKeyStoreFile(): File {
+    System.getenv("MORPHE_KEYSTORE")?.takeIf { it.isNotBlank() }?.let { return File(it) }
+    return File(System.getProperty("user.home"), "morphe")
+        .apply { mkdirs() }
+        .resolve("morphe.keystore")
 }
 
 private fun resolveOutputFile(

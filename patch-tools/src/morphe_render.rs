@@ -162,7 +162,7 @@ fn escape_kotlin(s: &str) -> String {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '$' => out.push_str("\\$"),
-            c if (c as u32) >= 32 && (c as u32) <= 126 => out.push(c),
+            c if c == ' ' || c.is_ascii_graphic() => out.push(c),
             c => {
                 write!(out, "\\u{:04x}", c as u32).expect("writing to a String cannot fail");
             }

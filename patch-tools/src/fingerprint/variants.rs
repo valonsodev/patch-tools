@@ -21,8 +21,6 @@ pub(crate) fn expand_variants(
                     method_call_feature(
                         instr.index,
                         kind.defining_class.clone(),
-                        true,
-                        true,
                         kind.name.clone(),
                         kind.parameters.clone(),
                         kind.return_type.clone(),
@@ -37,8 +35,6 @@ pub(crate) fn expand_variants(
                     field_access_feature(
                         instr.index,
                         kind.defining_class.clone(),
-                        true,
-                        true,
                         kind.name.clone(),
                         kind.field_type.clone(),
                     ),
@@ -51,11 +47,11 @@ pub(crate) fn expand_variants(
     variants_per.into_iter().multi_cartesian_product().collect()
 }
 
+/// Builds the "resolved to the concrete defining class" variant of a same-class
+/// method call (hence `same_defining_class: true`, `use_this_defining_class: true`).
 fn method_call_feature(
     index: u32,
     defining_class: String,
-    same_defining_class: bool,
-    use_this_defining_class: bool,
     name: String,
     parameters: Vec<String>,
     return_type: String,
@@ -65,8 +61,8 @@ fn method_call_feature(
         kind: Some(instruction_feature::Kind::MethodCall(
             InstructionMethodCall {
                 defining_class,
-                same_defining_class,
-                use_this_defining_class,
+                same_defining_class: true,
+                use_this_defining_class: true,
                 name,
                 parameters,
                 return_type,
@@ -75,11 +71,10 @@ fn method_call_feature(
     }
 }
 
+/// See [`method_call_feature`]; the same resolved-class variant for field access.
 fn field_access_feature(
     index: u32,
     defining_class: String,
-    same_defining_class: bool,
-    use_this_defining_class: bool,
     name: String,
     field_type: String,
 ) -> InstructionFeature {
@@ -88,8 +83,8 @@ fn field_access_feature(
         kind: Some(instruction_feature::Kind::FieldAccess(
             InstructionFieldAccess {
                 defining_class,
-                same_defining_class,
-                use_this_defining_class,
+                same_defining_class: true,
+                use_this_defining_class: true,
                 name,
                 field_type,
             },

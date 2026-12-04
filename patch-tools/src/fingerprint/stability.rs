@@ -53,11 +53,8 @@ pub(crate) fn minification_score(fqn: &str) -> i32 {
         return 0;
     }
 
-    let mut normalized = fqn.trim();
+    let mut normalized = fqn.trim().trim_start_matches('[');
 
-    while normalized.starts_with('[') {
-        normalized = &normalized[1..];
-    }
     if let Some(s) = normalized.strip_prefix('L')
         && let Some(s2) = s.strip_suffix(';')
     {
@@ -70,7 +67,10 @@ pub(crate) fn minification_score(fqn: &str) -> i32 {
         return 0;
     }
 
-    if PRIMITIVE_NAMES.contains(&normalized.to_lowercase().as_str()) {
+    if PRIMITIVE_NAMES
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(normalized))
+    {
         return 0;
     }
 
@@ -88,15 +88,18 @@ pub(crate) fn minification_score(fqn: &str) -> i32 {
         return 0;
     }
 
-    let relevant: Vec<&&str> = segments
+    let is_known_package =
+        |segment: &str| KNOWN_PACKAGES.iter().any(|pkg| pkg.eq_ignore_ascii_case(segment));
+    let relevant: Vec<&str> = segments
         .iter()
-        .skip_while(|s| KNOWN_PACKAGES.contains(&s.to_lowercase().as_str()))
+        .copied()
+        .skip_while(|segment| is_known_package(segment))
         .collect();
-    let relevant = if relevant.is_empty() {
+    if relevant.is_empty() {
         return 0;
-    } else {
-        relevant.into_iter().rev().take(4).collect::<Vec<_>>()
-    };
+    }
+    // Score at most the last four segments (nearest the class/method name).
+    let relevant: Vec<&str> = relevant.into_iter().rev().take(4).collect();
 
     let suspicious: i32 = relevant.iter().map(|s| segment_minification_score(s)).sum();
     let count = i32::try_from(relevant.len()).expect("relevant package segments capped at 4");

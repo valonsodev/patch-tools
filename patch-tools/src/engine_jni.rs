@@ -5,7 +5,7 @@ use crate::types::{
 use anyhow::{Context, Result};
 use jni::objects::{Global, JByteArray, JObject, JString, JValue};
 use jni::strings::JNIString;
-use jni::{InitArgsBuilder, JavaVM, jni_sig, jni_str};
+use jni::{Env, InitArgsBuilder, JavaVM, jni_sig, jni_str};
 use prost::Message;
 use std::io::Write;
 use tempfile::{Builder, NamedTempFile};
@@ -98,72 +98,58 @@ impl EngineJni {
     }
 
     pub fn load_apk(&self, path: &str) -> Result<Option<ApkIdentity>> {
-        match self.call_bytes_method_1("loadApkProto", path)? {
-            Some(bytes) => Ok(Some(decode_message(
-                bytes.as_slice(),
-                "deserialize ApkIdentity",
-            )?)),
-            None => Ok(None),
-        }
+        self.call_bytes_1("loadApkProto", path)?
+            .map(|bytes| decode_message(&bytes, "deserialize ApkIdentity"))
+            .transpose()
     }
 
     pub fn unload_apk(&self, apk_id: &str) -> Result<()> {
-        self.jvm
-            .attach_current_thread(|env| -> Result<()> {
-                let arg = env.new_string(apk_id).context("new_string")?;
-                env.call_method(
-                    &self.facade,
-                    jni_str!("unloadApk"),
-                    jni_sig!("(Ljava/lang/String;)V"),
-                    &[JValue::Object(&arg)],
-                )
-                .context("unloadApk call failed")?;
-                Ok(())
-            })
-            .context("attach")
+        self.with_env(|env| {
+            let arg = env.new_string(apk_id).context("failed to create Java string")?;
+            env.call_method(
+                &self.facade,
+                jni_str!("unloadApk"),
+                jni_sig!("(Ljava/lang/String;)V"),
+                &[JValue::Object(&arg)],
+            )
+            .context("unloadApk call failed")?;
+            Ok(())
+        })
     }
 
     pub fn get_apk_status(&self, apk_id: &str) -> Result<ApkStatus> {
         let bytes = self
-            .call_bytes_method_1("getApkStatusProto", apk_id)?
+            .call_bytes_1("getApkStatusProto", apk_id)?
             .context("getApkStatusProto returned null")?;
-        decode_message(bytes.as_slice(), "deserialize apk status")
+        decode_message(&bytes, "deserialize apk status")
     }
 
     pub fn get_method_smali(&self, apk_id: &str, method_id: &str) -> Result<Option<String>> {
-        self.jvm
-            .attach_current_thread(|env| -> Result<Option<String>> {
-                let jarg1 = env.new_string(apk_id).context("new_string")?;
-                let jarg2 = env.new_string(method_id).context("new_string")?;
-                let result = env
-                    .call_method(
-                        &self.facade,
-                        jni_str!("getMethodSmali"),
-                        jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"),
-                        &[JValue::Object(&jarg1), JValue::Object(&jarg2)],
-                    )
-                    .context("getMethodSmali call failed")?
-                    .into_object()
-                    .context("expected object")?;
-
-                if result.is_null() {
-                    return Ok(None);
-                }
-                let jstr = JString::cast_local(env, result).context("expected string")?;
-                Ok(Some(
-                    jstr.try_to_string(env)
-                        .context("failed to convert Java string")?,
-                ))
-            })
-            .context("attach")
+        self.with_env(|env| {
+            let apk = env.new_string(apk_id).context("failed to create Java string")?;
+            let method = env
+                .new_string(method_id)
+                .context("failed to create Java string")?;
+            let result = env
+                .call_method(
+                    &self.facade,
+                    jni_str!("getMethodSmali"),
+                    jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"),
+                    &[JValue::Object(&apk), JValue::Object(&method)],
+                )
+                .context("getMethodSmali call failed")?
+                .into_object()
+                .context("expected object return")?;
+            object_to_string(env, result)
+        })
     }
 
     pub fn get_apk_method_data(&self, apk_id: &str) -> Result<Vec<MethodData>> {
         let bytes = self
-            .call_bytes_method_1("getApkMethodDataProto", apk_id)?
+            .call_bytes_1("getApkMethodDataProto", apk_id)?
             .context("getApkMethodDataProto returned null")?;
         let method_data =
-            decode_message::<MethodDataList>(bytes.as_slice(), "deserialize method data list")?;
+            decode_message::<MethodDataList>(&bytes, "deserialize method data list")?;
         validate_method_data(&method_data.items)?;
         Ok(method_data.items)
     }
@@ -174,14 +160,14 @@ impl EngineJni {
         fingerprint_result_cap: i32,
         save_patched_apks: bool,
     ) -> Result<ExecutionResultResponse> {
-        let bytes = self.call_bytes_method_3(
+        let bytes = self.call_bytes_3(
             "evaluateScriptProto",
             script_path,
             fingerprint_result_cap,
             save_patched_apks,
         )?;
         let execution_result = decode_message::<ExecutionResultResponse>(
-            bytes.as_slice(),
+            &bytes,
             "deserialize execution result response",
         )?;
         validate_engine_events(&execution_result.events)?;
@@ -189,78 +175,82 @@ impl EngineJni {
     }
 
     fn close(&self) -> Result<()> {
-        self.jvm
-            .attach_current_thread(|env| -> Result<()> {
-                env.call_method(&self.facade, jni_str!("close"), jni_sig!("()V"), &[])
-                    .context("close call failed")?;
-                Ok(())
-            })
-            .context("attach")
+        self.with_env(|env| {
+            env.call_method(&self.facade, jni_str!("close"), jni_sig!("()V"), &[])
+                .context("close call failed")?;
+            Ok(())
+        })
     }
 
-    fn call_bytes_method_1(&self, method: &str, arg: &str) -> Result<Option<Vec<u8>>> {
+    /// Attach the current thread to the JVM and run `f` with the JNI environment.
+    fn with_env<T>(&self, f: impl FnOnce(&mut Env) -> Result<T>) -> Result<T> {
         self.jvm
-            .attach_current_thread(|env| -> Result<Option<Vec<u8>>> {
-                let jarg = env.new_string(arg).context("new_string")?;
-                let name = JNIString::new(method);
-                let result = env
-                    .call_method(
-                        &self.facade,
-                        &name,
-                        jni_sig!("(Ljava/lang/String;)[B"),
-                        &[JValue::Object(&jarg)],
-                    )
-                    .with_context(|| format!("{method} call failed"))?
-                    .into_object()
-                    .context("expected object")?;
-
-                if result.is_null() {
-                    return Ok(None);
-                }
-                let jbytes = JByteArray::cast_local(env, result).context("expected byte array")?;
-                Ok(Some(
-                    env.convert_byte_array(&jbytes)
-                        .context("convert_byte_array")?,
-                ))
-            })
-            .context("attach")
+            .attach_current_thread(f)
+            .context("failed to attach JVM thread")
     }
 
-    fn call_bytes_method_3(
-        &self,
-        method: &str,
-        arg: &str,
-        number: i32,
-        flag: bool,
-    ) -> Result<Vec<u8>> {
-        self.jvm
-            .attach_current_thread(|env| -> Result<Vec<u8>> {
-                let jarg = env.new_string(arg).context("new_string")?;
-                let name = JNIString::new(method);
-                let result = env
-                    .call_method(
-                        &self.facade,
-                        &name,
-                        jni_sig!("(Ljava/lang/String;IZ)[B"),
-                        &[
-                            JValue::Object(&jarg),
-                            JValue::Int(number),
-                            JValue::Bool(flag),
-                        ],
-                    )
-                    .with_context(|| format!("{method} call failed"))?
-                    .into_object()
-                    .context("expected object")?;
-
-                if result.is_null() {
-                    anyhow::bail!("{method} returned null");
-                }
-                let jbytes = JByteArray::cast_local(env, result).context("expected byte array")?;
-                env.convert_byte_array(&jbytes)
-                    .context("convert_byte_array")
-            })
-            .context("attach")
+    /// Call a facade method taking one `String` and returning a `byte[]` (or `null`).
+    fn call_bytes_1(&self, method: &str, arg: &str) -> Result<Option<Vec<u8>>> {
+        self.with_env(|env| {
+            let arg = env.new_string(arg).context("failed to create Java string")?;
+            let result = env
+                .call_method(
+                    &self.facade,
+                    JNIString::new(method),
+                    jni_sig!("(Ljava/lang/String;)[B"),
+                    &[JValue::Object(&arg)],
+                )
+                .with_context(|| format!("{method} call failed"))?
+                .into_object()
+                .context("expected object return")?;
+            object_to_bytes(env, result)
+        })
     }
+
+    /// Call a facade method taking `(String, int, boolean)` and returning a non-null `byte[]`.
+    fn call_bytes_3(&self, method: &str, arg: &str, number: i32, flag: bool) -> Result<Vec<u8>> {
+        self.with_env(|env| {
+            let arg = env.new_string(arg).context("failed to create Java string")?;
+            let result = env
+                .call_method(
+                    &self.facade,
+                    JNIString::new(method),
+                    jni_sig!("(Ljava/lang/String;IZ)[B"),
+                    &[
+                        JValue::Object(&arg),
+                        JValue::Int(number),
+                        JValue::Bool(flag),
+                    ],
+                )
+                .with_context(|| format!("{method} call failed"))?
+                .into_object()
+                .context("expected object return")?;
+            object_to_bytes(env, result)?.with_context(|| format!("{method} returned null"))
+        })
+    }
+}
+
+/// Convert a JNI method result into owned bytes, mapping Java `null` to `None`.
+fn object_to_bytes(env: &mut Env, object: JObject) -> Result<Option<Vec<u8>>> {
+    if object.is_null() {
+        return Ok(None);
+    }
+    let bytes = JByteArray::cast_local(env, object).context("expected byte array")?;
+    env.convert_byte_array(&bytes)
+        .map(Some)
+        .context("failed to convert Java byte array")
+}
+
+/// Convert a JNI method result into an owned `String`, mapping Java `null` to `None`.
+fn object_to_string(env: &mut Env, object: JObject) -> Result<Option<String>> {
+    if object.is_null() {
+        return Ok(None);
+    }
+    let string = JString::cast_local(env, object).context("expected string")?;
+    string
+        .try_to_string(env)
+        .map(Some)
+        .context("failed to convert Java string")
 }
 
 impl Drop for EngineJni {

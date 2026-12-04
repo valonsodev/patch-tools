@@ -65,20 +65,29 @@ pub fn search_all_apks<'a>(
 
     for (identity, methods, haystacks) in apks {
         debug_assert_eq!(methods.len(), haystacks.len());
-        let mut scored: Vec<(u32, MethodInfoDto)> = Vec::new();
 
-        for (method, haystack) in methods.iter().zip(haystacks.iter()) {
-            if let Some(score) = pattern.score(haystack.slice(..), &mut matcher) {
-                scored.push((score, method.clone()));
-            }
-        }
+        // Rank by index first, then clone only the survivors — a broad query can
+        // match thousands of methods that are discarded by the `limit` truncation.
+        let mut scored: Vec<(u32, usize)> = methods
+            .iter()
+            .zip(haystacks.iter())
+            .enumerate()
+            .filter_map(|(index, (_, haystack))| {
+                pattern
+                    .score(haystack.slice(..), &mut matcher)
+                    .map(|score| (score, index))
+            })
+            .collect();
 
-        scored.sort_by_key(|score| std::cmp::Reverse(score.0));
+        scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
         let total = scored.len();
         scored.truncate(limit);
 
         if !scored.is_empty() {
-            let infos: Vec<MethodInfoDto> = scored.into_iter().map(|(_, info)| info).collect();
+            let infos: Vec<MethodInfoDto> = scored
+                .into_iter()
+                .map(|(_, index)| methods[index].clone())
+                .collect();
             results.insert(
                 format!("{} / {}", identity.package_name, identity.package_version),
                 (total, infos),

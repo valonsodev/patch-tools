@@ -27,6 +27,16 @@ use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+/// Default number of results returned when a request omits an explicit limit.
+const DEFAULT_RESULT_LIMIT: u32 = 8;
+/// Default cap on fingerprint results emitted per matched item during script execution.
+const DEFAULT_FINGERPRINT_CAP: u32 = 15;
+
+/// Convert a request limit to `usize`, saturating rather than wrapping on 32-bit targets.
+fn limit_to_usize(limit: Option<u32>) -> usize {
+    usize::try_from(limit.unwrap_or(DEFAULT_RESULT_LIMIT)).unwrap_or(usize::MAX)
+}
+
 /// Read-mostly state shared across request handlers.
 struct SharedState {
     apks: HashMap<String, Arc<ApkData>>,
@@ -244,7 +254,9 @@ async fn handle_execute(
     engine_tx: &EngineHandle,
     execute: crate::types::ExecuteRequest,
 ) -> DaemonResponse {
-    let raw_cap = execute.fingerprint_result_cap.unwrap_or(15);
+    let raw_cap = execute
+        .fingerprint_result_cap
+        .unwrap_or(DEFAULT_FINGERPRINT_CAP);
     let Ok(cap) = i32::try_from(raw_cap) else {
         return DaemonResponse::error(format!(
             "fingerprint_result_cap exceeds i32::MAX: {raw_cap}"
@@ -266,7 +278,7 @@ async fn handle_generate_fingerprint(
     state: &Arc<RwLock<SharedState>>,
     generate: crate::types::GenerateFingerprintRequest,
 ) -> DaemonResponse {
-    let limit = generate.limit.unwrap_or(8) as usize;
+    let limit = limit_to_usize(generate.limit);
     let apk = match resolve_loaded_apk(state, generate.apk_id.as_deref()).await {
         Ok(apk) => apk,
         Err(error) => return DaemonResponse::error(error),
@@ -353,7 +365,7 @@ async fn handle_generate_class_fingerprint(
     state: &Arc<RwLock<SharedState>>,
     generate: crate::types::GenerateClassFingerprintRequest,
 ) -> DaemonResponse {
-    let limit = generate.limit.unwrap_or(8) as usize;
+    let limit = limit_to_usize(generate.limit);
     let apk = match resolve_loaded_apk(state, generate.apk_id.as_deref()).await {
         Ok(apk) => apk,
         Err(error) => return DaemonResponse::error(error),
@@ -409,7 +421,7 @@ async fn handle_generate_common_fingerprint(
     state: &Arc<RwLock<SharedState>>,
     generate: crate::types::GenerateCommonFingerprintRequest,
 ) -> DaemonResponse {
-    let limit = generate.limit.unwrap_or(8) as usize;
+    let limit = limit_to_usize(generate.limit);
 
     if generate.targets.len() < 2 {
         return DaemonResponse::error("common-fingerprint requires at least 2 APK/method pairs");
@@ -512,7 +524,7 @@ async fn handle_search_methods(
         let state = state.read().await;
         state.apks.values().cloned().collect()
     };
-    let limit = search_methods.limit.unwrap_or(8) as usize;
+    let limit = limit_to_usize(search_methods.limit);
     let query = search_methods.query;
 
     match rayon_spawn(move || search_methods_response(&apks, &query, limit)).await {
@@ -539,7 +551,7 @@ fn search_methods_response(apks: &[Arc<ApkData>], query: &str, limit: usize) -> 
             apk_id,
             MethodInfoList {
                 items: methods,
-                total: total as u32,
+                total: u32::try_from(total).unwrap_or(u32::MAX),
             },
         )
     })
@@ -556,7 +568,7 @@ async fn handle_map_method(
     state: &Arc<RwLock<SharedState>>,
     map_method: crate::types::MapMethodRequest,
 ) -> DaemonResponse {
-    let limit = map_method.limit.unwrap_or(8) as usize;
+    let limit = limit_to_usize(map_method.limit);
     let (source_apk, target_apk) = {
         let state = state.read().await;
         if state.apks.len() < 2 {

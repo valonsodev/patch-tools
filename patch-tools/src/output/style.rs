@@ -1,14 +1,16 @@
 use owo_colors::OwoColorize;
+use std::sync::LazyLock;
 use supports_color::Stream;
 
-fn color_enabled() -> bool {
-    supports_color::on(Stream::Stdout).is_some()
-}
+/// Probed once — terminal color support does not change over a process's lifetime,
+/// so re-detecting on every styled fragment is wasted work.
+static COLOR_ENABLED: LazyLock<bool> =
+    LazyLock::new(|| supports_color::on(Stream::Stdout).is_some());
 
 macro_rules! style_fn {
     ($name:ident, $($method:ident).+) => {
         pub fn $name(text: &str) -> String {
-            if color_enabled() {
+            if *COLOR_ENABLED {
                 text.$($method()).+.to_string()
             } else {
                 text.to_string()

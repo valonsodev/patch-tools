@@ -105,7 +105,7 @@ pub(crate) fn is_unique(
         if !instr_tokens.is_empty() {
             if !instr_set
                 .iter()
-                .all(|token| indexed.instruction_token_set.contains(token))
+                .all(|token| indexed.instruction_token_positions.contains_key(token))
             {
                 continue;
             }

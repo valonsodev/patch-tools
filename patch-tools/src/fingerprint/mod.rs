@@ -1,5 +1,6 @@
 mod candidates;
 mod common;
+mod driver;
 mod generate;
 mod index;
 mod map;

@@ -24,6 +24,9 @@ pub(super) trait Formatter {
     }
     fn labeled_diff_block(&self, label: &str, kind: &str, diff_text: &str) -> String;
     fn no_changes_msg(&self) -> String;
+    /// A 1-based numbered fingerprint entry followed by its code block. Shared by
+    /// the single-method and common (cross-APK) fingerprint renderers.
+    fn numbered_fingerprint(&self, number: usize, code: &str) -> String;
 }
 
 /// Format a method id directly for the human renderer. Markdown renderers
@@ -95,6 +98,14 @@ impl Formatter for MarkdownFormatter {
 
     fn no_changes_msg(&self) -> String {
         "(no visible changes)\n\n".to_string()
+    }
+
+    fn numbered_fingerprint(&self, number: usize, code: &str) -> String {
+        format!(
+            "{}{}",
+            self.heading(3, &format!("Fingerprint {number}")),
+            self.code_block("kotlin", code)
+        )
     }
 }
 
@@ -172,6 +183,14 @@ impl Formatter for HumanFormatter {
 
     fn no_changes_msg(&self) -> String {
         format!("    {}\n", style::dimmed("No visible changes."))
+    }
+
+    fn numbered_fingerprint(&self, number: usize, code: &str) -> String {
+        format!(
+            "{}\n{}",
+            style::cyan(&format!("#{number}")),
+            self.code_block("", code)
+        )
     }
 }
 
