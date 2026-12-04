@@ -203,7 +203,7 @@ class MorpheEngine(
             val event =
                 runCatching {
                     val patches = session.patchValues.map {
-                        it as? Patch<*> ?: error("Expected Patch, got ${it::class.simpleName}")
+                        it as? Patch ?: error("Expected Patch, got ${it::class.simpleName}")
                     }
                     logger.info { "Saving patched APK: item=${session.patchGroupId.label}, apk=${apk.identity.friendlyName}" }
                     val outputFile = savePatchedApk(apk, patches, session.patchGroupId.label)
@@ -245,7 +245,7 @@ class MorpheEngine(
             return
         }
 
-        val patches = freshPatches.map { it.value as Patch<*> }
+        val patches = freshPatches.map { it.value as Patch }
         val result = apk.runPatchesAndCollectDiffs(patches)
         addResult(EngineResult.BytecodePatchResult(result.methodDiffs, result.classDiffs))
         addResult(EngineResult.ResourcePatchResult(result.resourceChanges))
@@ -349,6 +349,7 @@ internal fun classifyScriptResult(value: Any?): List<ClassifiedScriptItem> {
                 is BytecodePatch -> ScriptItemKind.BytecodePatch
                 is ResourcePatch -> ScriptItemKind.ResourcePatch
                 is RawResourcePatch -> ScriptItemKind.RawResourcePatch
+                is Patch -> ScriptItemKind.Patch
                 is Fingerprint -> ScriptItemKind.Fingerprint
                 else -> ScriptItemKind.Generic
             }
@@ -357,6 +358,7 @@ internal fun classifyScriptResult(value: Any?): List<ClassifiedScriptItem> {
                 is BytecodePatch -> item.name?.ifBlank { null } ?: "BytecodePatch #${index + 1}"
                 is ResourcePatch -> item.name?.ifBlank { null } ?: "ResourcePatch #${index + 1}"
                 is RawResourcePatch -> item.name?.ifBlank { null } ?: "RawResourcePatch #${index + 1}"
+                is Patch -> item.name?.ifBlank { null } ?: "Patch #${index + 1}"
                 is Fingerprint ->
                     item::class.simpleName?.takeIf { !it.startsWith("Fingerprint") }
                         ?: item.name?.ifBlank { null }
@@ -376,7 +378,7 @@ private const val SIGNER_NAME = MORPHE_KEY_ALIAS
 
 internal suspend fun savePatchedApk(
     apk: LoadedApk,
-    patches: List<Patch<*>>,
+    patches: List<Patch>,
     patchLabel: String,
 ): File =
     withContext(Dispatchers.IO) {

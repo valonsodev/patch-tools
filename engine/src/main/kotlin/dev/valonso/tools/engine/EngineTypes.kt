@@ -30,12 +30,15 @@ enum class ScriptItemKind {
     BytecodePatch,
     ResourcePatch,
     RawResourcePatch,
+
+    /** A unified patch built with `patch()`, which can use both bytecode and resources. */
+    Patch,
     Fingerprint,
     Generic,
     ;
 
     val isPatch: Boolean
-        get() = this == BytecodePatch || this == ResourcePatch || this == RawResourcePatch
+        get() = this == BytecodePatch || this == ResourcePatch || this == RawResourcePatch || this == Patch
 }
 
 /**

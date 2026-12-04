@@ -151,7 +151,6 @@ class LoadedApk(
                 .readMultidexFileFromZip(
                     this.workingFile,
                     this.patcherTempPath.resolve("engine-dex-load"),
-                    null,
                 ).dexFile
                 .classes
                 .toList()
@@ -179,7 +178,7 @@ class LoadedApk(
         return method.toSmaliString(classDef)
     }
 
-    suspend fun runPatchesAndCollectDiffs(patches: List<Patch<*>>): PatchDiffResult {
+    suspend fun runPatchesAndCollectDiffs(patches: List<Patch>): PatchDiffResult {
         logger.debug { "Running ${patches.size} patch(es) for ${sourceFile.name} and collecting diffs" }
 
         val methodDiffs = mutableMapOf<String, MethodDiff>()
@@ -387,20 +386,16 @@ class LoadedApk(
     fun createIsolatedPatcher(temporaryFilesPath: File): Patcher =
         Companion.createPatcher(
             PatcherConfig(
-                workingFile,
-                temporaryFilesPath,
-                null,
-                temporaryFilesPath.absolutePath,
+                apkFile = workingFile,
+                temporaryFilesPath = temporaryFilesPath,
             ),
         )
 
     private fun createPatcher(): Patcher =
         Companion.createPatcher(
             PatcherConfig(
-                this.workingFile,
-                this.patcherTempPath,
-                null,
-                this.patcherTempPath.absolutePath,
+                apkFile = this.workingFile,
+                temporaryFilesPath = this.patcherTempPath,
             ),
         )
 
