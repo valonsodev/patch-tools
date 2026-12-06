@@ -6,7 +6,7 @@ use super::candidates::{SemanticFingerprint, SignatureCombo};
 use super::driver::{FingerprintSearch, MAX_EMITTED_FINGERPRINTS, SearchStrategy};
 use super::index::{FingerprintIndex, MethodEntry};
 use super::stability::sort_fingerprints;
-use super::tokens::feature_to_token;
+use super::tokens::{InstructionToken, feature_to_token};
 use super::uniqueness::is_unique;
 use super::variants::expand_variants;
 
@@ -68,8 +68,8 @@ struct CommonTargets<'a> {
 }
 
 impl SearchStrategy for CommonTargets<'_> {
-    fn variant_accepted(&self, variant: &[InstructionFeature]) -> bool {
-        variant_is_common(&self.targets, variant)
+    fn variant_accepted(&self, tokens: &[InstructionToken]) -> bool {
+        tokens_are_common(&self.targets, tokens)
     }
 
     fn is_unique(&self, semantic: &SemanticFingerprint) -> bool {
@@ -144,28 +144,31 @@ fn common_instruction_score(
     let single = [feature];
     expand_variants(&single)
         .into_iter()
-        .filter(|variant| variant_is_common(targets, variant))
-        .map(|variant| {
-            variant.iter().fold(0usize, |acc, feature| {
-                let token = feature_to_token(feature);
-                targets.iter().fold(acc, |acc, target| {
-                    let count = target
-                        .index
-                        .instruction_token_posting
-                        .get(&token)
-                        .map_or(usize::MAX / 4, Vec::len);
-                    acc.saturating_add(count)
+        .filter_map(|variant| {
+            let tokens: Vec<InstructionToken> = variant.iter().map(feature_to_token).collect();
+            tokens_are_common(targets, &tokens).then(|| {
+                tokens.iter().fold(0usize, |acc, token| {
+                    targets.iter().fold(acc, |acc, target| {
+                        let count = target
+                            .index
+                            .instruction_token_posting
+                            .get(token)
+                            .map_or(usize::MAX / 4, Vec::len);
+                        acc.saturating_add(count)
+                    })
                 })
             })
         })
         .min()
 }
 
-fn variant_is_common(targets: &[CommonSearchTarget<'_>], variant: &[InstructionFeature]) -> bool {
-    let tokens = variant.iter().map(feature_to_token).collect::<Vec<_>>();
+fn tokens_are_common(targets: &[CommonSearchTarget<'_>], tokens: &[InstructionToken]) -> bool {
     targets.iter().all(|target| {
-        tokens
-            .iter()
-            .all(|token| target.source.instruction_token_positions.contains_key(token))
+        tokens.iter().all(|token| {
+            target
+                .source
+                .instruction_token_positions
+                .contains_key(token)
+        })
     })
 }

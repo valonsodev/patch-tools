@@ -1,5 +1,5 @@
 use crate::types::{InstructionFeature, instruction_feature};
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 /// Index-friendly instruction token stripped of bytecode index.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -73,60 +73,40 @@ pub(crate) fn feature_to_token(feat: &InstructionFeature) -> InstructionToken {
     }
 }
 
-pub(crate) fn feature_to_index_tokens(feat: &InstructionFeature) -> Vec<InstructionToken> {
+pub(crate) fn feature_to_index_tokens(
+    feat: &InstructionFeature,
+) -> (InstructionToken, Option<InstructionToken>) {
     let base = feature_to_token(feat);
-    match feat.kind_ref() {
+    let extra = match feat.kind_ref() {
         instruction_feature::Kind::MethodCall(kind)
             if kind.same_defining_class && !kind.use_this_defining_class =>
         {
-            vec![
-                base,
-                InstructionToken::MethodCall {
-                    defining_class: None,
-                    same_defining_class: true,
-                    name: kind.name.clone(),
-                    parameters: kind.parameters.clone(),
-                    return_type: kind.return_type.clone(),
-                },
-            ]
+            Some(InstructionToken::MethodCall {
+                defining_class: None,
+                same_defining_class: true,
+                name: kind.name.clone(),
+                parameters: kind.parameters.clone(),
+                return_type: kind.return_type.clone(),
+            })
         }
         instruction_feature::Kind::FieldAccess(kind)
             if kind.same_defining_class && !kind.use_this_defining_class =>
         {
-            vec![
-                base,
-                InstructionToken::FieldAccess {
-                    defining_class: None,
-                    same_defining_class: true,
-                    name: kind.name.clone(),
-                    field_type: kind.field_type.clone(),
-                },
-            ]
+            Some(InstructionToken::FieldAccess {
+                defining_class: None,
+                same_defining_class: true,
+                name: kind.name.clone(),
+                field_type: kind.field_type.clone(),
+            })
         }
-        _ => vec![base],
-    }
-}
-
-pub(crate) fn intersect_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
-    let mut result = Vec::with_capacity(a.len().min(b.len()));
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Equal => {
-                result.push(a[i]);
-                i += 1;
-                j += 1;
-            }
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-        }
-    }
-    result
+        _ => None,
+    };
+    (base, extra)
 }
 
 pub(crate) fn is_subsequence(
     tokens: &[InstructionToken],
-    positions: &HashMap<InstructionToken, Vec<u32>>,
+    positions: &FxHashMap<InstructionToken, Vec<u32>>,
 ) -> bool {
     if tokens.is_empty() {
         return true;
@@ -136,16 +116,11 @@ pub(crate) fn is_subsequence(
         let Some(pos_array) = positions.get(token) else {
             return false;
         };
-        match pos_array.binary_search(&next_target) {
-            Ok(idx) => next_target = pos_array[idx].saturating_add(1),
-            Err(idx) => {
-                if idx < pos_array.len() {
-                    next_target = pos_array[idx].saturating_add(1);
-                } else {
-                    return false;
-                }
-            }
-        }
+        let idx = pos_array.partition_point(|&pos| pos < next_target);
+        let Some(&found) = pos_array.get(idx) else {
+            return false;
+        };
+        next_target = found.saturating_add(1);
     }
     true
 }

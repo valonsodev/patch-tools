@@ -304,10 +304,6 @@ fn generate_fingerprint_response(
     unique_id: &str,
     limit: usize,
 ) -> DaemonResponse {
-    let target_method = apk
-        .method_infos
-        .iter()
-        .find(|method| method.unique_id == unique_id);
     match crate::fingerprint::generate_all(&apk.fingerprint_index, unique_id, limit) {
         Ok(fingerprints) => DaemonResponse {
             kind: Some(daemon_response::Kind::FingerprintResult(
@@ -317,6 +313,7 @@ fn generate_fingerprint_response(
         Err(error) => {
             let message = format!("{error:#}");
             if message.contains("Could not distinguish target method") {
+                let target_method = apk.method_info_by_id(unique_id);
                 match crate::fingerprint::best_class_fingerprint_for_method(
                     &apk.fingerprint_index,
                     unique_id,
@@ -402,9 +399,7 @@ fn generate_class_fingerprint_response(
                     class_id: resolved_class_id,
                     fingerprints: fingerprints
                         .into_iter()
-                        .map(|candidate| {
-                            to_class_fingerprint_candidate(candidate, &apk.method_infos)
-                        })
+                        .map(|candidate| to_class_fingerprint_candidate(candidate, apk))
                         .collect(),
                 },
             )),
@@ -491,13 +486,7 @@ fn common_fingerprint_response(
 
     let mut target_dtos = Vec::with_capacity(targets.len());
     for target in targets {
-        let Some(method) = target
-            .apk
-            .method_infos
-            .iter()
-            .find(|method| method.unique_id == target.method_id)
-            .cloned()
-        else {
+        let Some(method) = target.apk.method_info_by_id(&target.method_id).cloned() else {
             return DaemonResponse::error(format!("Method not found: {}", target.method_id));
         };
 
@@ -632,12 +621,7 @@ fn map_method_response(
     target_apk: &Arc<ApkData>,
     limit: usize,
 ) -> DaemonResponse {
-    let Some(source_method) = source_apk
-        .method_infos
-        .iter()
-        .find(|method| method.unique_id == source_method_id)
-        .cloned()
-    else {
+    let Some(source_method) = source_apk.method_info_by_id(source_method_id).cloned() else {
         return DaemonResponse::error(format!("Method not found: {source_method_id}"));
     };
 
@@ -651,18 +635,13 @@ fn map_method_response(
         Err(error) => return DaemonResponse::error(format!("{error:#}")),
     };
 
-    let method_infos_by_id = target_apk
-        .method_infos
-        .iter()
-        .map(|method| (method.unique_id.as_str(), method))
-        .collect::<HashMap<_, _>>();
     let candidates = candidates
         .into_iter()
         .filter_map(|candidate| {
-            method_infos_by_id
-                .get(candidate.method_id.as_str())
+            target_apk
+                .method_info_by_id(&candidate.method_id)
                 .map(|method| MethodMapCandidateDto {
-                    method: Some((*method).clone()),
+                    method: Some(method.clone()),
                     similarity: candidate.similarity,
                 })
         })
@@ -720,11 +699,10 @@ async fn handle_status(state: &Arc<RwLock<SharedState>>) -> DaemonResponse {
 
 fn to_class_fingerprint_candidate(
     candidate: ClassFingerprintCandidate,
-    method_infos: &[MethodInfoDto],
+    apk: &ApkData,
 ) -> ClassFingerprintCandidateDto {
-    let source_method = method_infos
-        .iter()
-        .find(|method| method.unique_id == candidate.source_method_id)
+    let source_method = apk
+        .method_info_by_id(&candidate.source_method_id)
         .map(|method| MatchedMethodDto {
             unique_id: method.unique_id.clone(),
             defining_class: method.defining_class.clone(),

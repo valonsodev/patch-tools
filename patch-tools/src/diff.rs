@@ -5,10 +5,11 @@ use std::path::Path;
 use crate::output::style;
 use crate::syndiff::{
     diff_smali_snippets, diff_xml_snippets, is_smali_line_directive, is_smali_structural_only_line,
-    smali_lines_are_label_rename,
+    smali_label_free_skeleton,
 };
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
+use rustc_hash::FxHashMap;
 use similar::{ChangeTag, TextDiff};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,10 +51,10 @@ struct SemanticRenderOptions {
     /// force-highlighted instead of rendered as silent plain text (Smali
     /// `:cond_0`, `.line 42`).
     structural_only: Option<fn(&str) -> bool>,
-    /// Delete+Insert pairs within one change block for which this returns
-    /// `true` are silenced as rebuild noise — every `:cond_NN` / `.line N`
-    /// shifts when the patch inserts instructions earlier in the method.
-    noise_pair: Option<fn(&str, &str) -> bool>,
+    /// Canonical skeleton for detecting rebuild-noise Delete+Insert pairs
+    /// within one change block — every `:cond_NN` / `.line N` shifts when the
+    /// patch inserts instructions earlier in the method.
+    noise_skeleton: Option<fn(&str) -> String>,
     /// Lines for which this returns `true` are dropped from the diff
     /// entirely (Smali `.line` debug directives).
     suppress_line: Option<fn(&str) -> bool>,
@@ -78,7 +79,16 @@ fn render_line_diff_with_separator(
 ) -> String {
     let diff = TextDiff::from_lines(original, modified);
     let mut out = String::new();
-    let width = line_number_width(original, modified);
+    let width = if show_line_numbers {
+        digit_width(
+            original
+                .split_inclusive('\n')
+                .count()
+                .max(modified.split_inclusive('\n').count()),
+        )
+    } else {
+        0
+    };
 
     for (index, hunk) in diff
         .unified_diff()
@@ -135,23 +145,42 @@ pub fn render_smali_diff(
                 merge_mode: SegmentMergeMode::Standard,
                 group_separator: None,
                 structural_only: Some(is_smali_structural_only_line),
-                noise_pair: Some(smali_lines_are_label_rename),
+                noise_skeleton: Some(smali_label_free_skeleton),
                 suppress_line: Some(is_smali_line_directive),
             },
         ),
-        None => render_line_diff_with_separator(original, modified, context_lines, mode, true, None),
+        None => {
+            render_line_diff_with_separator(original, modified, context_lines, mode, true, None)
+        }
     }
 }
 
+#[cfg(test)]
 pub fn render_xml_diff(
     original: &str,
     modified: &str,
     _context_lines: usize,
     mode: RenderMode,
 ) -> String {
+    render_xml_diff_if_changed(original, modified, mode).unwrap_or_default()
+}
+
+/// Canonicalizes both XML documents once and renders their diff if they differ.
+/// Returns `None` when both documents parse as XML and are canonically identical
+/// (e.g. a document a patch only opened and re-serialized with different formatting).
+pub fn render_xml_diff_if_changed(
+    original: &str,
+    modified: &str,
+    mode: RenderMode,
+) -> Option<String> {
     match normalized_xml_pair(original, modified) {
-        Some((original, modified)) => render_xml_diff_inner(&original, &modified, mode),
-        None => render_xml_diff_inner(original, modified, mode),
+        Some((original, modified)) => {
+            if original == modified {
+                return None;
+            }
+            Some(render_xml_diff_inner(&original, &modified, mode))
+        }
+        None => Some(render_xml_diff_inner(original, modified, mode)),
     }
 }
 
@@ -172,19 +201,24 @@ fn render_xml_diff_inner(original: &str, modified: &str, mode: RenderMode) -> St
                     merge_mode: SegmentMergeMode::Xml,
                     group_separator: Some("..."),
                     structural_only: None,
-                    noise_pair: None,
+                    noise_skeleton: None,
                     suppress_line: None,
                 },
             );
-            let line = render_line_diff_with_separator(
-                original,
-                modified,
-                context_lines,
-                mode,
-                false,
-                Some("..."),
-            );
-            select_xml_rendering(semantic, line)
+            if !semantic.is_empty() && !semantic.contains("{+") {
+                let line = render_line_diff_with_separator(
+                    original,
+                    modified,
+                    context_lines,
+                    mode,
+                    false,
+                    Some("..."),
+                );
+                if !line.is_empty() && line.lines().filter(|line| line.contains("{+")).count() > 1 {
+                    return line;
+                }
+            }
+            semantic
         }
         None => render_line_diff_with_separator(
             original,
@@ -194,18 +228,6 @@ fn render_xml_diff_inner(original: &str, modified: &str, mode: RenderMode) -> St
             false,
             Some("..."),
         ),
-    }
-}
-
-/// Whether two XML documents are the same once canonicalized, as [`render_xml_diff`] compares them.
-/// A document a patch only opened and saved is written out again with other formatting.
-pub fn xml_equivalent(original: &str, modified: &str) -> bool {
-    match (
-        normalize_xml_for_diff(original),
-        normalize_xml_for_diff(modified),
-    ) {
-        (Some(original), Some(modified)) => original == modified,
-        _ => false,
     }
 }
 
@@ -221,21 +243,6 @@ fn normalized_xml_pair(original: &str, modified: &str) -> Option<(String, String
         normalize_xml_for_diff(original)?,
         normalize_xml_for_diff(modified)?,
     ))
-}
-
-fn select_xml_rendering(semantic: String, line: String) -> String {
-    if semantic.is_empty() || line.is_empty() {
-        return semantic;
-    }
-
-    let semantic_has_insertions = semantic.contains("{+");
-    let line_insertions = line.lines().filter(|line| line.contains("{+")).count();
-
-    if !semantic_has_insertions && line_insertions > 1 {
-        return line;
-    }
-
-    semantic
 }
 
 #[derive(Debug)]
@@ -260,7 +267,7 @@ struct OpenXmlElement {
 
 fn normalize_xml_for_diff(source: &str) -> Option<String> {
     let nodes = parse_xml_nodes(source)?;
-    let mut out = String::new();
+    let mut out = String::with_capacity(source.len());
 
     for node in &nodes {
         render_canonical_xml_node(node, 0, &mut out);
@@ -336,30 +343,18 @@ fn handle_xml_event(
             push_xml_node(
                 roots,
                 stack,
-                CanonicalXmlNode::Comment(
-                    comment.as_ref().trim().to_owned(),
-                ),
+                CanonicalXmlNode::Comment(comment.as_ref().trim().to_owned()),
             );
         }
         Event::DocType(doc_type) => {
             push_xml_raw(
                 roots,
                 stack,
-                format!(
-                    "<!DOCTYPE {}>",
-                    doc_type.as_ref().trim()
-                ),
+                format!("<!DOCTYPE {}>", doc_type.as_ref().trim()),
             );
         }
         Event::PI(instruction) => {
-            push_xml_raw(
-                roots,
-                stack,
-                format!(
-                    "<?{}?>",
-                    instruction.as_ref().trim()
-                ),
-            );
+            push_xml_raw(roots, stack, format!("<?{}?>", instruction.as_ref().trim()));
         }
         Event::GeneralRef(reference) => {
             let text = format!("&{};", reference.as_ref());
@@ -374,10 +369,7 @@ fn handle_xml_event(
 fn parse_xml_decl_attrs(decl: &quick_xml::events::BytesDecl<'_>) -> Vec<(String, String)> {
     let mut attrs = Vec::new();
     if let Ok(version) = decl.version() {
-        attrs.push((
-            "version".to_owned(),
-            version.into_owned(),
-        ));
+        attrs.push(("version".to_owned(), version.into_owned()));
     }
     if let Some(Ok(encoding)) = decl.encoding() {
         // Encoding names are case-insensitive, and decoders and serializers spell them differently
@@ -385,10 +377,7 @@ fn parse_xml_decl_attrs(decl: &quick_xml::events::BytesDecl<'_>) -> Vec<(String,
         attrs.push(("encoding".to_owned(), encoding.to_ascii_lowercase()));
     }
     if let Some(Ok(standalone)) = decl.standalone() {
-        attrs.push((
-            "standalone".to_owned(),
-            standalone.into_owned(),
-        ));
+        attrs.push(("standalone".to_owned(), standalone.into_owned()));
     }
     attrs
 }
@@ -419,10 +408,7 @@ fn parse_xml_tag_attrs(tag: &BytesStart<'_>) -> Option<Vec<(String, String)>> {
 
     for attr in tag.attributes().with_checks(false) {
         let attr = attr.ok()?;
-        attrs.push((
-            attr.key.as_ref().to_owned(),
-            attr.value.as_ref().to_owned(),
-        ));
+        attrs.push((attr.key.as_ref().to_owned(), attr.value.as_ref().to_owned()));
     }
 
     attrs.sort_by(|lhs, rhs| lhs.0.cmp(&rhs.0));
@@ -457,18 +443,10 @@ fn push_xml_raw(roots: &mut Vec<CanonicalXmlNode>, stack: &mut [OpenXmlElement],
 }
 
 fn render_canonical_xml_node(node: &CanonicalXmlNode, depth: usize, out: &mut String) {
-    let indent = "  ".repeat(depth);
-
     match node {
         CanonicalXmlNode::Declaration(attrs) => {
             out.push_str("<?xml");
-            for (name, value) in attrs {
-                out.push(' ');
-                out.push_str(name);
-                out.push_str("=\"");
-                out.push_str(value);
-                out.push('"');
-            }
+            write_xml_attrs(attrs, out);
             out.push_str("?>\n");
         }
         CanonicalXmlNode::Element {
@@ -476,21 +454,20 @@ fn render_canonical_xml_node(node: &CanonicalXmlNode, depth: usize, out: &mut St
             attrs,
             children,
         } => {
-            let attrs = render_xml_attrs(attrs);
             if children.is_empty() {
-                out.push_str(&indent);
+                write_xml_indent(depth, out);
                 out.push('<');
                 out.push_str(name);
-                out.push_str(&attrs);
+                write_xml_attrs(attrs, out);
                 out.push_str(" />\n");
                 return;
             }
 
             if let [CanonicalXmlNode::Text(text)] = children.as_slice() {
-                out.push_str(&indent);
+                write_xml_indent(depth, out);
                 out.push('<');
                 out.push_str(name);
-                out.push_str(&attrs);
+                write_xml_attrs(attrs, out);
                 out.push('>');
                 out.push_str(text);
                 out.push_str("</");
@@ -499,43 +476,47 @@ fn render_canonical_xml_node(node: &CanonicalXmlNode, depth: usize, out: &mut St
                 return;
             }
 
-            out.push_str(&indent);
+            write_xml_indent(depth, out);
             out.push('<');
             out.push_str(name);
-            out.push_str(&attrs);
+            write_xml_attrs(attrs, out);
             out.push_str(">\n");
 
             for child in children {
                 render_canonical_xml_node(child, depth + 1, out);
             }
 
-            out.push_str(&indent);
+            write_xml_indent(depth, out);
             out.push_str("</");
             out.push_str(name);
             out.push_str(">\n");
         }
         CanonicalXmlNode::Text(text) => {
-            out.push_str(&indent);
+            write_xml_indent(depth, out);
             out.push_str(text);
             out.push('\n');
         }
         CanonicalXmlNode::Comment(text) => {
-            out.push_str(&indent);
+            write_xml_indent(depth, out);
             out.push_str("<!--");
             out.push_str(text);
             out.push_str("-->\n");
         }
         CanonicalXmlNode::Raw(text) => {
-            out.push_str(&indent);
+            write_xml_indent(depth, out);
             out.push_str(text.trim());
             out.push('\n');
         }
     }
 }
 
-fn render_xml_attrs(attrs: &[(String, String)]) -> String {
-    let mut out = String::new();
+fn write_xml_indent(depth: usize, out: &mut String) {
+    for _ in 0..depth {
+        out.push_str("  ");
+    }
+}
 
+fn write_xml_attrs(attrs: &[(String, String)], out: &mut String) {
     for (name, value) in attrs {
         out.push(' ');
         out.push_str(name);
@@ -543,8 +524,6 @@ fn render_xml_attrs(attrs: &[(String, String)]) -> String {
         out.push_str(value);
         out.push('"');
     }
-
-    out
 }
 
 fn render_semantic_diff(
@@ -561,7 +540,11 @@ fn render_semantic_diff(
     let diff = TextDiff::from_lines(original, modified);
     let original_line_spans = line_spans(original);
     let modified_line_spans = line_spans(modified);
-    let width = line_number_width(original, modified);
+    let width = if options.show_line_numbers {
+        digit_width(original_line_spans.len().max(modified_line_spans.len()))
+    } else {
+        0
+    };
 
     let mut semantic_lines: Vec<_> = diff
         .iter_all_changes()
@@ -619,7 +602,7 @@ fn render_semantic_diff(
     apply_structural_fixup(
         &mut semantic_lines,
         options.structural_only,
-        options.noise_pair,
+        options.noise_skeleton,
     );
 
     if let Some(suppress_line) = options.suppress_line {
@@ -652,7 +635,7 @@ fn render_semantic_diff(
     out
 }
 
-/// Silence Delete+Insert pairs that `noise_pair` flags as rebuild noise
+/// Silence Delete+Insert pairs that share the same `noise_skeleton`
 /// (`similar` splits any line difference into Delete+Insert, so a patch that
 /// shifts bytecode offsets floods the diff with `:cond_NN`/`.line N` renames).
 /// As a fallback, promote a lone structural-only Delete or Insert into a
@@ -661,11 +644,12 @@ fn render_semantic_diff(
 fn apply_structural_fixup(
     semantic_lines: &mut [SemanticLine],
     is_structural: Option<fn(&str) -> bool>,
-    noise_pair: Option<fn(&str, &str) -> bool>,
+    noise_skeleton: Option<fn(&str) -> String>,
 ) {
     let mut paired = vec![false; semantic_lines.len()];
 
-    if let Some(noise_pair) = noise_pair {
+    if let Some(skeleton) = noise_skeleton {
+        let mut insert_buckets: FxHashMap<String, Vec<usize>> = FxHashMap::default();
         let mut index = 0;
         while index < semantic_lines.len() {
             if semantic_lines[index].tag == ChangeTag::Equal {
@@ -674,23 +658,44 @@ fn apply_structural_fixup(
             }
 
             let start = index;
+            let mut has_delete = false;
+            let mut has_insert = false;
             while index < semantic_lines.len() && semantic_lines[index].tag != ChangeTag::Equal {
+                match semantic_lines[index].tag {
+                    ChangeTag::Delete => has_delete = true,
+                    ChangeTag::Insert => has_insert = true,
+                    ChangeTag::Equal => {}
+                }
                 index += 1;
             }
             let end = index;
+
+            if !has_delete || !has_insert {
+                continue;
+            }
+
+            insert_buckets.clear();
+            for (insert_idx, line) in semantic_lines.iter().enumerate().take(end).skip(start) {
+                if line.tag == ChangeTag::Insert {
+                    insert_buckets
+                        .entry(skeleton(&line.line))
+                        .or_default()
+                        .push(insert_idx);
+                }
+            }
 
             for delete_idx in start..end {
                 if semantic_lines[delete_idx].tag != ChangeTag::Delete || paired[delete_idx] {
                     continue;
                 }
-                for insert_idx in start..end {
-                    if semantic_lines[insert_idx].tag != ChangeTag::Insert || paired[insert_idx] {
-                        continue;
-                    }
-                    if noise_pair(
-                        &semantic_lines[delete_idx].line,
-                        &semantic_lines[insert_idx].line,
-                    ) {
+                let key = skeleton(&semantic_lines[delete_idx].line);
+                let Some(candidates) = insert_buckets.get(&key) else {
+                    continue;
+                };
+                for &insert_idx in candidates {
+                    if !paired[insert_idx]
+                        && semantic_lines[delete_idx].line != semantic_lines[insert_idx].line
+                    {
                         paired[delete_idx] = true;
                         paired[insert_idx] = true;
                         break;
@@ -1005,11 +1010,9 @@ fn line_content_end(line_start: usize, line: &str) -> usize {
 
 fn intersect_line_ranges(line_range: &Range<usize>, ranges: &[Range<usize>]) -> Vec<Range<usize>> {
     let mut intersections = Vec::new();
+    let start_idx = ranges.partition_point(|range| range.end <= line_range.start);
 
-    for range in ranges {
-        if range.end <= line_range.start {
-            continue;
-        }
+    for range in &ranges[start_idx..] {
         if range.start >= line_range.end {
             break;
         }
@@ -1170,13 +1173,14 @@ fn active_change_groups(lines: &[RenderedLine], context_lines: usize) -> Vec<Ran
     groups
 }
 
-fn line_number_width(original: &str, modified: &str) -> usize {
-    line_spans(original)
-        .len()
-        .max(line_spans(modified).len())
-        .max(1)
-        .to_string()
-        .len()
+fn digit_width(max_line: usize) -> usize {
+    let mut n = max_line.max(1);
+    let mut width = 0;
+    while n > 0 {
+        n /= 10;
+        width += 1;
+    }
+    width
 }
 
 fn maybe_prefix_line_numbers(

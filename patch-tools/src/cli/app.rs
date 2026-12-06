@@ -261,10 +261,12 @@ fn split_common_fingerprint_targets(
     }
 
     Ok(args
-        .chunks_exact(2)
-        .map(|pair| CommonFingerprintTargetSelector {
-            apk_id: pair[0].clone(),
-            method_id: pair[1].clone(),
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[apk_id, method_id]| CommonFingerprintTargetSelector {
+            apk_id: apk_id.clone(),
+            method_id: method_id.clone(),
         })
         .collect())
 }

@@ -3,7 +3,9 @@
 use crate::engine_jni::EngineJni;
 use crate::fingerprint::FingerprintIndex;
 use crate::search;
-use crate::types::{ApkIdentity, ApkStatus, ExecutionResultResponse, MethodData, MethodInfoDto};
+use crate::types::{
+    ApkIdentity, ApkStatus, ExecutionResultResponse, MethodData, MethodFeaturesDto, MethodInfoDto,
+};
 use anyhow::{Context, Result};
 use nucleo_matcher::Utf32String;
 use tokio::sync::{mpsc, oneshot};
@@ -14,6 +16,14 @@ pub struct ApkData {
     pub method_infos: Vec<MethodInfoDto>,
     pub search_haystacks: Vec<Utf32String>,
     pub fingerprint_index: FingerprintIndex,
+}
+
+impl ApkData {
+    pub fn method_info_by_id(&self, method_id: &str) -> Option<&MethodInfoDto> {
+        self.fingerprint_index
+            .method_index_by_id(method_id)
+            .and_then(|index| self.method_infos.get(index))
+    }
 }
 
 pub struct LoadedApk {
@@ -48,16 +58,26 @@ impl EngineHandle {
     }
 
     pub async fn load_apk(&self, path: String) -> Result<Option<LoadedApk>> {
-        self.dispatch(move |engine| {
-            engine.load_apk(&path).and_then(|identity| match identity {
-                Some(identity) => {
-                    let methods = engine.get_apk_method_data(&identity.id)?;
-                    let status = engine.get_apk_status(&identity.id)?;
-                    let apk = build_apk_data(identity.clone(), status, methods)?;
-                    Ok(Some(LoadedApk { identity, apk }))
-                }
-                None => Ok(None),
+        let raw = self
+            .dispatch(move |engine| {
+                engine.load_apk(&path).and_then(|identity| match identity {
+                    Some(identity) => {
+                        let methods = engine.get_apk_method_data(&identity.id)?;
+                        let status = engine.get_apk_status(&identity.id)?;
+                        Ok(Some((identity, status, methods)))
+                    }
+                    None => Ok(None),
+                })
             })
+            .await??;
+
+        let Some((identity, status, methods)) = raw else {
+            return Ok(None);
+        };
+
+        rayon_spawn(move || {
+            let apk = build_apk_data(identity.clone(), status, methods)?;
+            Ok(Some(LoadedApk { identity, apk }))
         })
         .await?
     }
@@ -152,12 +172,24 @@ fn build_apk_data(
         );
     }
 
-    let method_infos = methods
-        .iter()
-        .map(|method| method.info_ref().clone())
-        .collect::<Vec<_>>();
-    let search_haystacks = search::build_search_index(&method_infos);
-    let fingerprint_index = crate::fingerprint::build_index(methods);
+    let mut method_infos = Vec::with_capacity(methods.len());
+    let mut method_features: Vec<MethodFeaturesDto> = Vec::with_capacity(methods.len());
+    for method in methods {
+        // The proto fields are guaranteed populated by `engine_jni::validate_method_data`.
+        method_infos.push(
+            method
+                .info
+                .expect("validated method data missing info (must be checked at the JNI boundary)"),
+        );
+        method_features.push(method.features.expect(
+            "validated method data missing features (must be checked at the JNI boundary)",
+        ));
+    }
+
+    let (search_haystacks, fingerprint_index) = rayon::join(
+        || search::build_search_index(&method_infos),
+        || crate::fingerprint::build_index(&method_infos, method_features),
+    );
 
     Ok(ApkData {
         identity,

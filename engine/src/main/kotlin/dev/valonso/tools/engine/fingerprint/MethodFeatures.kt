@@ -2,6 +2,7 @@ package dev.valonso.tools.engine.fingerprint
 
 import app.morphe.patcher.extensions.InstructionExtensions.instructionsOrNull
 import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.ReferenceType
 import com.android.tools.smali.dexlib2.iface.Method
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
@@ -108,67 +109,83 @@ data class MethodFeatures(
          * Kotlin source code is valid.
          */
         fun extract(method: Method): MethodFeatures {
+            val definingClass = method.definingClass
             val instructions =
                 buildList {
                     method.instructionsOrNull?.forEachIndexed { index, instruction ->
                         when {
-                            instruction.isStringInstruction() -> {
-                                val ref = (instruction as ReferenceInstruction).reference as? StringReference
-                                if (ref != null) {
-                                    add(
-                                        InstructionFeature.StringConst(
-                                            index,
-                                            ref.string,
-                                        ),
-                                    )
-                                }
-                            }
-
                             instruction is WideLiteralInstruction -> {
                                 add(InstructionFeature.Literal(index, instruction.wideLiteral))
                             }
 
-                            instruction is ReferenceInstruction && instruction.reference is MethodReference -> {
-                                val ref = instruction.reference as MethodReference
-                                add(
-                                    InstructionFeature.MethodCall(
-                                        index = index,
-                                        definingClass = ref.definingClass,
-                                        sameDefiningClass = ref.definingClass == method.definingClass,
-                                        useThisDefiningClass = false,
-                                        name = ref.name,
-                                        parameters = ref.parameterTypes.map { it.toString() },
-                                        returnType = ref.returnType,
-                                    ),
-                                )
-                            }
+                            instruction is ReferenceInstruction -> {
+                                when (instruction.referenceType) {
+                                    ReferenceType.STRING -> {
+                                        if (instruction.isStringInstruction()) {
+                                            val ref = instruction.reference as? StringReference
+                                            if (ref != null) {
+                                                add(InstructionFeature.StringConst(index, ref.string))
+                                            }
+                                        }
+                                    }
 
-                            instruction is ReferenceInstruction && instruction.reference is FieldReference -> {
-                                val ref = instruction.reference as FieldReference
-                                add(
-                                    InstructionFeature.FieldAccess(
-                                        index = index,
-                                        definingClass = ref.definingClass,
-                                        sameDefiningClass = ref.definingClass == method.definingClass,
-                                        useThisDefiningClass = false,
-                                        name = ref.name,
-                                        type = ref.type,
-                                    ),
-                                )
-                            }
+                                    ReferenceType.METHOD -> {
+                                        val ref = instruction.reference as? MethodReference
+                                        if (ref != null) {
+                                            val refClass = ref.definingClass
+                                            add(
+                                                InstructionFeature.MethodCall(
+                                                    index = index,
+                                                    definingClass = refClass,
+                                                    sameDefiningClass = refClass == definingClass,
+                                                    useThisDefiningClass = false,
+                                                    name = ref.name,
+                                                    parameters = ref.parameterTypes.map { it.toString() },
+                                                    returnType = ref.returnType,
+                                                ),
+                                            )
+                                        }
+                                    }
 
-                            instruction is ReferenceInstruction && instruction.reference is TypeReference -> {
-                                val ref = instruction.reference as TypeReference
-                                when (instruction.opcode) {
-                                    Opcode.NEW_INSTANCE,
-                                    Opcode.NEW_ARRAY,
-                                    -> add(InstructionFeature.NewInstance(index, ref.type))
+                                    ReferenceType.FIELD -> {
+                                        val ref = instruction.reference as? FieldReference
+                                        if (ref != null) {
+                                            val refClass = ref.definingClass
+                                            add(
+                                                InstructionFeature.FieldAccess(
+                                                    index = index,
+                                                    definingClass = refClass,
+                                                    sameDefiningClass = refClass == definingClass,
+                                                    useThisDefiningClass = false,
+                                                    name = ref.name,
+                                                    type = ref.type,
+                                                ),
+                                            )
+                                        }
+                                    }
 
-                                    Opcode.INSTANCE_OF -> add(InstructionFeature.InstanceOf(index, ref.type))
+                                    ReferenceType.TYPE -> {
+                                        when (instruction.opcode) {
+                                            Opcode.NEW_INSTANCE,
+                                            Opcode.NEW_ARRAY,
+                                            -> {
+                                                val ref = instruction.reference as? TypeReference
+                                                if (ref != null) add(InstructionFeature.NewInstance(index, ref.type))
+                                            }
 
-                                    Opcode.CHECK_CAST -> add(InstructionFeature.CheckCast(index, ref.type))
+                                            Opcode.INSTANCE_OF -> {
+                                                val ref = instruction.reference as? TypeReference
+                                                if (ref != null) add(InstructionFeature.InstanceOf(index, ref.type))
+                                            }
 
-                                    else -> Unit
+                                            Opcode.CHECK_CAST -> {
+                                                val ref = instruction.reference as? TypeReference
+                                                if (ref != null) add(InstructionFeature.CheckCast(index, ref.type))
+                                            }
+
+                                            else -> {}
+                                        }
+                                    }
                                 }
                             }
 
@@ -184,9 +201,9 @@ data class MethodFeatures(
                     MethodSignature(
                         returnType = method.returnType,
                         accessFlags = method.accessFlags,
-                        parameters = method.parameters.map { it.type },
+                        parameters = method.parameterTypes.map { it.toString() },
                     ),
-                instructions = instructions.sorted(),
+                instructions = instructions,
             )
         }
     }

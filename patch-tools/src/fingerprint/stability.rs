@@ -1,4 +1,4 @@
-use std::cmp::Ordering;
+use std::cmp::Reverse;
 
 use crate::types::{InstructionFeature, MethodFingerprintDto, instruction_feature};
 
@@ -74,35 +74,43 @@ pub(crate) fn minification_score(fqn: &str) -> i32 {
         return 0;
     }
 
-    for infix in COMPILER_INFIXES {
-        if fqn.contains(infix) {
-            return 0;
+    if fqn.as_bytes().contains(&b'$') {
+        for infix in COMPILER_INFIXES {
+            if fqn.contains(infix) {
+                return 0;
+            }
         }
     }
 
-    let segments: Vec<&str> = normalized
-        .split(&['/', '.', '$'][..])
+    let is_known_package = |segment: &str| {
+        KNOWN_PACKAGES
+            .iter()
+            .any(|pkg| pkg.eq_ignore_ascii_case(segment))
+    };
+
+    // Keep at most the last four relevant segments (nearest the class/method name)
+    // in a fixed-size ring buffer without heap allocation.
+    let mut last_four = [""; 4];
+    let mut total_relevant = 0usize;
+    for segment in normalized
+        .split(['/', '.', '$'])
         .filter(|s| !s.is_empty())
-        .collect();
-    if segments.is_empty() {
-        return 0;
-    }
-
-    let is_known_package =
-        |segment: &str| KNOWN_PACKAGES.iter().any(|pkg| pkg.eq_ignore_ascii_case(segment));
-    let relevant: Vec<&str> = segments
-        .iter()
-        .copied()
         .skip_while(|segment| is_known_package(segment))
-        .collect();
-    if relevant.is_empty() {
+    {
+        last_four[total_relevant & 3] = segment;
+        total_relevant += 1;
+    }
+
+    if total_relevant == 0 {
         return 0;
     }
-    // Score at most the last four segments (nearest the class/method name).
-    let relevant: Vec<&str> = relevant.into_iter().rev().take(4).collect();
 
-    let suspicious: i32 = relevant.iter().map(|s| segment_minification_score(s)).sum();
-    let count = i32::try_from(relevant.len()).expect("relevant package segments capped at 4");
+    let count_usize = total_relevant.min(4);
+    let suspicious: i32 = last_four[..count_usize]
+        .iter()
+        .map(|s| segment_minification_score(s))
+        .sum();
+    let count = i32::try_from(count_usize).expect("relevant package segments capped at 4");
 
     if suspicious == 0 {
         return 0;
@@ -122,21 +130,23 @@ fn segment_minification_score(segment: &str) -> i32 {
     if s.is_empty() {
         return 0;
     }
-    let lower = s.to_lowercase();
 
-    if KNOWN_PACKAGES.contains(&lower.as_str()) || PRIMITIVE_NAMES.contains(&lower.as_str()) {
+    if KNOWN_PACKAGES.iter().any(|p| p.eq_ignore_ascii_case(s))
+        || PRIMITIVE_NAMES.iter().any(|p| p.eq_ignore_ascii_case(s))
+        || COMPILER_PATTERNS.iter().any(|p| p.eq_ignore_ascii_case(s))
+    {
         return 0;
     }
 
-    if COMPILER_PATTERNS.iter().any(|p| p.eq_ignore_ascii_case(s)) {
+    if s.len() == 2
+        && KNOWN_SHORT_SEGMENTS
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(s))
+    {
         return 0;
     }
 
-    if KNOWN_SHORT_SEGMENTS.contains(&lower.as_str()) {
-        return 0;
-    }
-
-    if s.chars().all(|c| c.is_ascii_digit()) {
+    if s.bytes().all(|b| b.is_ascii_digit()) {
         return 0;
     }
 
@@ -152,33 +162,40 @@ fn segment_minification_score(segment: &str) -> i32 {
         return 1;
     }
 
-    let bytes = lower.as_bytes();
-    let alpha_count = bytes.iter().take_while(|b| b.is_ascii_lowercase()).count();
-    if alpha_count <= 2 && alpha_count > 0 && bytes[alpha_count..].iter().all(u8::is_ascii_digit) {
-        return 1;
+    if s.is_ascii() {
+        let bytes = s.as_bytes();
+        let alpha_count = bytes.iter().take_while(|b| b.is_ascii_alphabetic()).count();
+        if alpha_count <= 2
+            && alpha_count > 0
+            && bytes[alpha_count..].iter().all(u8::is_ascii_digit)
+        {
+            return 1;
+        }
+    } else {
+        let lower = s.to_lowercase();
+        let bytes = lower.as_bytes();
+        let alpha_count = bytes.iter().take_while(|b| b.is_ascii_lowercase()).count();
+        if alpha_count <= 2
+            && alpha_count > 0
+            && bytes[alpha_count..].iter().all(u8::is_ascii_digit)
+        {
+            return 1;
+        }
     }
 
     0
 }
 
-/// Compute a stability score for a fingerprint.  **Lower is more stable**.
-pub(crate) fn stability_score(fp: &MethodFingerprintDto) -> i32 {
-    let mut score = 0i32;
-
-    if let Some(ref rt) = fp.return_type {
-        score += minification_score(rt);
-    }
-    if let Some(params) = fp.parameter_values() {
-        for p in params {
-            score += minification_score(p);
-        }
-    }
-
-    for instr in &fp.instructions {
-        score += instruction_stability(instr);
-    }
-
-    score
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct FingerprintRankKey {
+    ranking_cost: i32,
+    size: u32,
+    stability: i32,
+    string_count: Reverse<usize>,
+    literal_count: Reverse<usize>,
+    field_access_count: Reverse<usize>,
+    missing_return_type: bool,
+    missing_parameters: bool,
 }
 
 pub(crate) fn instruction_stability(instr: &InstructionFeature) -> i32 {
@@ -213,59 +230,56 @@ pub(crate) fn instruction_stability(instr: &InstructionFeature) -> i32 {
 }
 
 pub(crate) fn sort_fingerprints(fps: &mut [MethodFingerprintDto]) {
-    fps.sort_by(compare_fingerprints);
+    fps.sort_by_cached_key(rank_key);
 }
 
-pub(crate) fn compare_fingerprints(a: &MethodFingerprintDto, b: &MethodFingerprintDto) -> Ordering {
-    let a_stability = stability_score(a);
-    let b_stability = stability_score(b);
-    let a_rank = ranking_cost(a, a_stability);
-    let b_rank = ranking_cost(b, b_stability);
+pub(crate) fn rank_key(fp: &MethodFingerprintDto) -> FingerprintRankKey {
+    let mut stability = 0i32;
 
-    a_rank
-        .cmp(&b_rank)
-        .then(a.size.cmp(&b.size))
-        .then(a_stability.cmp(&b_stability))
-        .then(count_type(b, is_string_const).cmp(&count_type(a, is_string_const)))
-        .then(count_type(b, is_literal).cmp(&count_type(a, is_literal)))
-        .then(count_type(b, is_field_access).cmp(&count_type(a, is_field_access)))
-        .then({
-            let a_rt = i32::from(a.return_type.is_none());
-            let b_rt = i32::from(b.return_type.is_none());
-            a_rt.cmp(&b_rt)
-        })
-        .then({
-            let a_p = i32::from(a.parameters.is_none());
-            let b_p = i32::from(b.parameters.is_none());
-            a_p.cmp(&b_p)
-        })
+    if let Some(ref rt) = fp.return_type {
+        stability += minification_score(rt);
+    }
+    if let Some(params) = fp.parameter_values() {
+        for p in params {
+            stability += minification_score(p);
+        }
+    }
+
+    let mut string_count = 0usize;
+    let mut literal_count = 0usize;
+    let mut field_access_count = 0usize;
+
+    for instr in &fp.instructions {
+        stability += instruction_stability(instr);
+        match instr.kind_ref() {
+            instruction_feature::Kind::StringConst(_) => string_count += 1,
+            instruction_feature::Kind::Literal(_) => literal_count += 1,
+            instruction_feature::Kind::FieldAccess(_) => field_access_count += 1,
+            _ => {}
+        }
+    }
+
+    FingerprintRankKey {
+        ranking_cost: ranking_cost(fp.size, stability, string_count),
+        size: fp.size,
+        stability,
+        string_count: Reverse(string_count),
+        literal_count: Reverse(literal_count),
+        field_access_count: Reverse(field_access_count),
+        missing_return_type: fp.return_type.is_none(),
+        missing_parameters: fp.parameters.is_none(),
+    }
 }
 
-fn ranking_cost(fp: &MethodFingerprintDto, stability: i32) -> i32 {
+fn ranking_cost(fp_size: u32, stability: i32, string_count: usize) -> i32 {
     const SIZE_WEIGHT: i32 = 3;
 
     // Bonus on top of stability so multi-string fingerprints outrank terse
     // single-call / parameter-only matches without changing reported size.
-    let size = i32::try_from(fp.size).unwrap_or(i32::MAX / SIZE_WEIGHT);
-    let string_bonus = i32::try_from(count_type(fp, is_string_const)).unwrap_or(i32::MAX);
+    let size = i32::try_from(fp_size).unwrap_or(i32::MAX / SIZE_WEIGHT);
+    let string_bonus = i32::try_from(string_count).unwrap_or(i32::MAX);
 
     size.saturating_mul(SIZE_WEIGHT)
         .saturating_add(stability)
         .saturating_sub(string_bonus)
-}
-
-fn count_type(fp: &MethodFingerprintDto, predicate: fn(&InstructionFeature) -> bool) -> usize {
-    fp.instructions.iter().filter(|i| predicate(i)).count()
-}
-
-fn is_string_const(instr: &InstructionFeature) -> bool {
-    matches!(instr.kind_ref(), instruction_feature::Kind::StringConst(_))
-}
-
-fn is_literal(instr: &InstructionFeature) -> bool {
-    matches!(instr.kind_ref(), instruction_feature::Kind::Literal(_))
-}
-
-fn is_field_access(instr: &InstructionFeature) -> bool {
-    matches!(instr.kind_ref(), instruction_feature::Kind::FieldAccess(_))
 }

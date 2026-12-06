@@ -42,8 +42,8 @@ pub fn is_smali_line_directive(line: &str) -> bool {
     languages::smali::is_line_directive(line)
 }
 
-pub fn smali_lines_are_label_rename(lhs: &str, rhs: &str) -> bool {
-    languages::smali::lines_are_label_rename(lhs, rhs)
+pub fn smali_label_free_skeleton(line: &str) -> String {
+    languages::smali::label_free_skeleton(line)
 }
 
 pub fn diff_xml_snippets(

@@ -11,8 +11,8 @@ import dev.valonso.tools.engine.apk.ApkInputSupport
 import dev.valonso.tools.engine.apk.LoadedApk
 import dev.valonso.tools.engine.method.uniqueId
 import dev.valonso.tools.engine.scripting.MorpheScriptingHost
-import dev.valonso.tools.engine.scripting.ScriptOutputSink
 import dev.valonso.tools.engine.scripting.ScriptEvalResult
+import dev.valonso.tools.engine.scripting.ScriptOutputSink
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collect
@@ -102,16 +102,20 @@ class MorpheEngine(
                         )
                     return
                 }
-                is ScriptEvalResult.Success -> evalResult.value
+
+                is ScriptEvalResult.Success -> {
+                    evalResult.value
+                }
             }
 
         val allClassified = classifyScriptResult(scriptValue)
         if (allClassified.isEmpty()) {
-            events += EngineEvent.RunCompleted(
-                totalItems = 0,
-                totalApks = apks.size,
-                errors = listOf("Script returned null or empty result."),
-            )
+            events +=
+                EngineEvent.RunCompleted(
+                    totalItems = 0,
+                    totalApks = apks.size,
+                    errors = listOf("Script returned null or empty result."),
+                )
             return
         }
 
@@ -119,29 +123,41 @@ class MorpheEngine(
         val nonPatchItems = allClassified.filter { !it.id.kind.isPatch }
 
         // Build a single item ID for the combined patch group
-        val patchGroupId = if (patchItems.isNotEmpty()) {
-            val label = if (patchItems.size == 1) patchItems.single().id.label
-                        else "Patches: ${patchItems.joinToString(", ") { it.id.label }}"
-            ScriptItemId(index = 0, label = label, kind = patchItems.first().id.kind)
-        } else null
+        val patchGroupId =
+            if (patchItems.isNotEmpty()) {
+                val label =
+                    if (patchItems.size == 1) {
+                        patchItems.single().id.label
+                    } else {
+                        "Patches: ${patchItems.joinToString(", ") { it.id.label }}"
+                    }
+                ScriptItemId(index = 0, label = label, kind = patchItems.first().id.kind)
+            } else {
+                null
+            }
 
-        val reportedItems = buildList {
-            if (patchGroupId != null) add(patchGroupId)
-            addAll(nonPatchItems.map { it.id })
-        }
+        val reportedItems =
+            buildList {
+                if (patchGroupId != null) add(patchGroupId)
+                addAll(nonPatchItems.map { it.id })
+            }
 
-        val runSession = if (config.savePatchedApks && patchGroupId != null) {
-            EngineRunSession(
-                patchGroupId = patchGroupId,
-                patchValues = patchItems.map { it.value },
-                apksByApkId = apks.associateBy { it.id },
+        val runSession =
+            if (config.savePatchedApks && patchGroupId != null) {
+                EngineRunSession(
+                    patchGroupId = patchGroupId,
+                    patchValues = patchItems.map { it.value },
+                    apksByApkId = apks.associateBy { it.id },
+                )
+            } else {
+                null
+            }
+
+        events +=
+            EngineEvent.ItemsResolved(
+                items = reportedItems,
+                apks = apks.map { it.identity },
             )
-        } else null
-
-        events += EngineEvent.ItemsResolved(
-            items = reportedItems,
-            apks = apks.map { it.identity },
-        )
 
         val errors = mutableListOf<String>()
 
@@ -183,11 +199,12 @@ class MorpheEngine(
             }
         }
 
-        val runCompleted = EngineEvent.RunCompleted(
-            totalItems = reportedItems.size,
-            totalApks = apks.size,
-            errors = errors,
-        )
+        val runCompleted =
+            EngineEvent.RunCompleted(
+                totalItems = reportedItems.size,
+                totalApks = apks.size,
+                errors = errors,
+            )
         events += runCompleted
         if (runSession != null && runCompleted.totalItems > 0 && runCompleted.errors.isEmpty()) {
             appendPatchedApkSaveEvents(runSession, events)
@@ -201,9 +218,10 @@ class MorpheEngine(
         session.apks().forEach { apk ->
             val event =
                 runCatching {
-                    val patches = session.patchValues.map {
-                        it as? Patch ?: error("Expected Patch, got ${it::class.simpleName}")
-                    }
+                    val patches =
+                        session.patchValues.map {
+                            it as? Patch ?: error("Expected Patch, got ${it::class.simpleName}")
+                        }
                     logger.info { "Saving patched APK: item=${session.patchGroupId.label}, apk=${apk.identity.friendlyName}" }
                     val outputFile = savePatchedApk(apk, patches, session.patchGroupId.label)
                     EngineEvent.PatchedApkSaved(
@@ -267,16 +285,18 @@ class MorpheEngine(
         when (item.id.kind) {
             ScriptItemKind.Fingerprint -> {
                 val allMatches = apk.searchFingerprint(freshItem.value as Fingerprint)
-                    .map { method ->
-                        MatchedMethod(
-                            uniqueId = method.uniqueId,
-                            definingClass = method.definingClass,
-                            methodName = method.name,
-                            returnType = method.returnType,
-                            parameters = method.parameterTypes.map { it.toString() },
-                        )
-                    }
-                val matches = allMatches.take(config.fingerprintResultCap)
+                val matches =
+                    allMatches
+                        .take(config.fingerprintResultCap)
+                        .map { method ->
+                            MatchedMethod(
+                                uniqueId = method.uniqueId,
+                                definingClass = method.definingClass,
+                                methodName = method.name,
+                                returnType = method.returnType,
+                                parameters = method.parameterTypes.map { it.toString() },
+                            )
+                        }
                 addResult(EngineResult.FingerprintMatches(matches, allMatches.size))
             }
 
@@ -298,7 +318,10 @@ class MorpheEngine(
         addResult: (EngineResult) -> Unit,
     ): List<ClassifiedScriptItem>? =
         when (val freshResult = scriptingHost.evaluateScriptFile(scriptPath)) {
-            is ScriptEvalResult.Success -> classifyScriptResult(freshResult.value)
+            is ScriptEvalResult.Success -> {
+                classifyScriptResult(freshResult.value)
+            }
+
             is ScriptEvalResult.Failure -> {
                 addResult(
                     EngineResult.ItemError(
@@ -354,15 +377,31 @@ internal fun classifyScriptResult(value: Any?): List<ClassifiedScriptItem> {
             }
         val label =
             when (item) {
-                is BytecodePatch -> item.name?.ifBlank { null } ?: "BytecodePatch #${index + 1}"
-                is ResourcePatch -> item.name?.ifBlank { null } ?: "ResourcePatch #${index + 1}"
-                is RawResourcePatch -> item.name?.ifBlank { null } ?: "RawResourcePatch #${index + 1}"
-                is Patch -> item.name?.ifBlank { null } ?: "Patch #${index + 1}"
-                is Fingerprint ->
+                is BytecodePatch -> {
+                    item.name?.ifBlank { null } ?: "BytecodePatch #${index + 1}"
+                }
+
+                is ResourcePatch -> {
+                    item.name?.ifBlank { null } ?: "ResourcePatch #${index + 1}"
+                }
+
+                is RawResourcePatch -> {
+                    item.name?.ifBlank { null } ?: "RawResourcePatch #${index + 1}"
+                }
+
+                is Patch -> {
+                    item.name?.ifBlank { null } ?: "Patch #${index + 1}"
+                }
+
+                is Fingerprint -> {
                     item::class.simpleName?.takeIf { !it.startsWith("Fingerprint") }
                         ?: item.name?.ifBlank { null }
                         ?: "Fingerprint #${index + 1}"
-                else -> "${item::class.simpleName ?: "Unknown"} #${index + 1}"
+                }
+
+                else -> {
+                    "${item::class.simpleName ?: "Unknown"} #${index + 1}"
+                }
             }
         ClassifiedScriptItem(
             id = ScriptItemId(index = index, label = label, kind = kind),
@@ -457,11 +496,13 @@ private fun resolveOutputFile(
     return outputDir.resolve(fileName)
 }
 
+private val FILENAME_UNSAFE_REGEX = Regex("[^A-Za-z0-9._-]+")
+
 private fun sanitizeFileNameSegment(value: String): String {
     val sanitized =
         value
             .trim()
-            .replace(Regex("[^A-Za-z0-9._-]+"), "_")
+            .replace(FILENAME_UNSAFE_REGEX, "_")
             .trim('_', '.', '-')
             .ifBlank { "patched" }
 

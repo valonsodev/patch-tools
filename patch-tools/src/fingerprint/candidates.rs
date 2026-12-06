@@ -26,21 +26,20 @@ impl SignatureCombo {
             + usize::from(self.parameters.is_some())
     }
 
-    pub(crate) fn effective_return_type(&self) -> Option<String> {
-        if let (Some(flags), Some(return_type)) = (self.access_flags, &self.return_type)
+    pub(crate) fn effective_return_type(&self) -> Option<&str> {
+        if let (Some(flags), Some(return_type)) = (self.access_flags, self.return_type.as_deref())
             && DexAccessFlag::Constructor.is_set(flags)
             && return_type == "V"
         {
             return None;
         }
-        self.return_type.clone()
+        self.return_type.as_deref()
     }
 }
 
 pub(crate) struct Candidate {
     pub(crate) semantic: SemanticFingerprint,
     pub(crate) combo_idx: usize,
-    pub(crate) effective_rt: Option<String>,
     pub(crate) variant: Vec<InstructionFeature>,
 }
 
@@ -63,19 +62,19 @@ pub(crate) fn to_semantic(
     rt: Option<&str>,
     af: Option<i32>,
     params: Option<&[String]>,
-    instructions: &[InstructionFeature],
+    instructions: Vec<InstructionToken>,
 ) -> SemanticFingerprint {
     SemanticFingerprint {
         return_type: rt.map(ToOwned::to_owned),
         access_flags: af,
         parameters: params.map(ToOwned::to_owned),
-        instructions: instructions.iter().map(feature_to_token).collect(),
+        instructions,
     }
 }
 
 pub(crate) fn build_fingerprint(
     sig_combo: &SignatureCombo,
-    effective_rt: Option<&String>,
+    effective_rt: Option<String>,
     instructions: Vec<InstructionFeature>,
 ) -> MethodFingerprintDto {
     let mut size = instructions.len();
@@ -90,7 +89,7 @@ pub(crate) fn build_fingerprint(
     }
 
     MethodFingerprintDto {
-        return_type: effective_rt.cloned(),
+        return_type: effective_rt,
         access_flags: sig_combo.access_flags,
         parameters: sig_combo
             .parameters

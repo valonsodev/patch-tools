@@ -125,11 +125,7 @@ fn matches_package_version(package: &str, version: &str, candidate: &str) -> boo
 
 /// Accepts a `unique_id` or `java_signature`.
 pub fn resolve_method_id(apk: &ApkData, raw: &str) -> Option<String> {
-    if apk
-        .method_infos
-        .iter()
-        .any(|method| method.unique_id == raw)
-    {
+    if apk.fingerprint_index.contains_method_id(raw) {
         return Some(raw.to_string());
     }
 
@@ -146,14 +142,19 @@ pub fn resolve_class_id(apk: &ApkData, raw: &str) -> std::result::Result<String,
     }
 
     let mut matches = Vec::new();
-    for method in &apk.method_infos {
-        if method.defining_class == normalized || method.class_name == normalized {
-            matches.push(method.defining_class.clone());
+    for (defining_class, method_indices) in apk.fingerprint_index.class_method_indices() {
+        let class_name_matches = method_indices
+            .first()
+            .and_then(|&idx| usize::try_from(idx).ok())
+            .and_then(|idx| apk.method_infos.get(idx))
+            .is_some_and(|method| method.class_name == normalized);
+
+        if defining_class == normalized || class_name_matches {
+            matches.push(defining_class.to_owned());
         }
     }
 
     matches.sort();
-    matches.dedup();
 
     match matches.len() {
         1 => Ok(matches.remove(0)),

@@ -173,7 +173,6 @@ macro_rules! required_ref {
     };
 }
 
-required_ref!(MethodData, info_ref -> MethodInfoDto, info, "validated method data missing info");
 required_ref!(InstructionFeature, kind_ref -> instruction_feature::Kind, kind, "validated instruction feature missing kind");
 required_ref!(EngineEvent, kind_ref -> engine_event::Kind, kind, "validated engine event missing kind");
 required_ref!(EngineResult, kind_ref -> engine_result::Kind, kind, "validated engine result missing kind");

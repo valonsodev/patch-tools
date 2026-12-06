@@ -1,5 +1,5 @@
 use crate::morphe_render::{to_morphe_code_string, to_morphe_code_string_with_class_fingerprint};
-use crate::types::{InstructionFeature, MethodFingerprintDto};
+use crate::types::MethodFingerprintDto;
 use anyhow::{Result, bail};
 
 use super::candidates::{
@@ -7,7 +7,8 @@ use super::candidates::{
 };
 use super::driver::{FingerprintSearch, MAX_EMITTED_FINGERPRINTS, SearchStrategy};
 use super::index::FingerprintIndex;
-use super::stability::{compare_fingerprints, sort_fingerprints};
+use super::stability::{rank_key, sort_fingerprints};
+use super::tokens::InstructionToken;
 use super::uniqueness::{class_scope_for_method, is_unique};
 
 pub struct ClassFingerprintCandidate {
@@ -99,7 +100,7 @@ pub fn generate_class_fingerprints(
         );
     }
 
-    candidates.sort_by(|a, b| compare_fingerprints(&a.fingerprint, &b.fingerprint));
+    candidates.sort_by_cached_key(|candidate| rank_key(&candidate.fingerprint));
     candidates.truncate(limit.min(MAX_EMITTED_FINGERPRINTS));
     Ok(candidates)
 }
@@ -153,7 +154,7 @@ struct SingleTarget<'a> {
 }
 
 impl SearchStrategy for SingleTarget<'_> {
-    fn variant_accepted(&self, _variant: &[InstructionFeature]) -> bool {
+    fn variant_accepted(&self, _tokens: &[InstructionToken]) -> bool {
         true
     }
 

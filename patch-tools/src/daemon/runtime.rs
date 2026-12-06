@@ -67,11 +67,11 @@ pub async fn start(sock: &Path, apks: &[PathBuf]) -> Result<()> {
 
     if !apks.is_empty() {
         println!("Preloading {} APK(s)...", apks.len());
+        let mut client = DaemonClient::connect(sock).await?;
         for apk in apks {
             let path = apk
                 .canonicalize()
                 .with_context(|| format!("APK not found: {}", apk.display()))?;
-            let mut client = DaemonClient::connect(sock).await?;
             let resp = client.load_apk(path.to_string_lossy().as_ref()).await?;
             output::print_response_checked(&resp, OutputFormat::Human)?;
         }

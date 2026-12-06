@@ -470,17 +470,17 @@ fn collect_child_nodes<'tree>(
     options: BuildTreeOptions,
 ) -> Vec<tree_sitter::Node<'tree>> {
     let child_count = ts_node.child_count();
-    let skip_first = u32::from(delimiters[0].is_some());
+    let skip_first = usize::from(delimiters[0].is_some());
     let skip_last = u32::from(delimiters[1].is_some());
 
-    let end = child_count.saturating_sub(skip_last);
-    let mut children = Vec::with_capacity(end.saturating_sub(skip_first) as usize);
+    let end = child_count.saturating_sub(skip_last) as usize;
+    if end <= skip_first {
+        return Vec::new();
+    }
 
-    for index in skip_first..end {
-        let Some(child) = ts_node.child(index) else {
-            continue;
-        };
-
+    let mut children = Vec::with_capacity(end - skip_first);
+    let mut cursor = ts_node.walk();
+    for child in ts_node.children(&mut cursor).take(end).skip(skip_first) {
         if options
             .skip_node
             .is_some_and(|skip_node| skip_node(child, source))
@@ -504,10 +504,8 @@ fn detect_node_delimiters<'a>(
     let mut remaining_children = ts_node.child_count();
 
     if remaining_children >= 2
-        && let (Some(first_child), Some(last_child)) = (
-            ts_node.child(0),
-            ts_node.child(remaining_children - 1),
-        )
+        && let (Some(first_child), Some(last_child)) =
+            (ts_node.child(0), ts_node.child(remaining_children - 1))
         && first_child.start_byte() == ts_node.start_byte()
         && last_child.end_byte() == ts_node.end_byte()
         && let Some((open, close)) = detect(first_child, last_child, source)

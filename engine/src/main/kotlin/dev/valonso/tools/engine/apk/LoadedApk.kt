@@ -3,16 +3,19 @@ package dev.valonso.tools.engine.apk
 import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.Patcher
 import app.morphe.patcher.PatcherConfig
-import app.morphe.patcher.currentPatcherVersion
 import app.morphe.patcher.apk.ApkManifest
+import app.morphe.patcher.currentPatcherVersion
 import app.morphe.patcher.dex.DexReadWrite
 import app.morphe.patcher.patch.Patch
-import app.morphe.patcher.patch.patch
 import app.morphe.patcher.patch.decode
+import app.morphe.patcher.patch.patch
 import app.morphe.patcher.patch.resourceFile
 import app.morphe.patcher.util.proxy.mutableTypes.MutableClass
+import app.morphe.patcher.util.proxy.mutableTypes.MutableMethod
+import com.android.tools.smali.dexlib2.dexbacked.DexBackedMethod
 import com.android.tools.smali.dexlib2.iface.ClassDef
 import com.android.tools.smali.dexlib2.iface.Method
+import com.android.tools.smali.dexlib2.iface.MethodParameter
 import dev.valonso.tools.engine.ApkIdentity
 import dev.valonso.tools.engine.ClassChangeKind
 import dev.valonso.tools.engine.ClassDiff
@@ -21,18 +24,21 @@ import dev.valonso.tools.engine.MethodDiff
 import dev.valonso.tools.engine.PatchDiffResult
 import dev.valonso.tools.engine.ResourceChange
 import dev.valonso.tools.engine.ResourceChangeKind
-import dev.valonso.tools.engine.method.javaSignature
+import dev.valonso.tools.engine.method.dexToJavaNameWithNestedClasses
+import dev.valonso.tools.engine.method.javaReturnType
 import dev.valonso.tools.engine.method.uniqueId
 import dev.valonso.tools.engine.patcher.ResourceChangeSet
 import dev.valonso.tools.engine.patcher.ResourcePath
 import dev.valonso.tools.engine.patcher.resourceChanges
 import dev.valonso.tools.engine.patcher.resourceCoder
+import dev.valonso.tools.engine.smali.toClassDefinition
 import dev.valonso.tools.engine.smali.toHeaderSmaliString
 import dev.valonso.tools.engine.smali.toSmaliString
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.flow.collect
 import java.io.File
 import java.security.MessageDigest
+import java.util.HexFormat
 import java.util.UUID
 
 class LoadedApk(
@@ -45,13 +51,15 @@ class LoadedApk(
 ) {
     companion object {
         private val logger = KotlinLogging.logger("LoadedApk")
+        private val hexFormat = HexFormat.of()
+        private const val HASH_BUFFER_SIZE = 64 * 1024
 
         fun computeContentHash(sourceFile: File): String =
             MessageDigest
                 .getInstance("SHA-256")
                 .let { digest ->
-                    sourceFile.inputStream().buffered().use { input ->
-                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                    sourceFile.inputStream().use { input ->
+                        val buffer = ByteArray(HASH_BUFFER_SIZE)
                         while (true) {
                             val bytesRead = input.read(buffer)
                             if (bytesRead < 0) break
@@ -60,8 +68,10 @@ class LoadedApk(
                             }
                         }
                     }
-                    digest.digest().joinToString("") { "%02x".format(it) }
+                    hexFormat.formatHex(digest.digest())
                 }
+
+        private fun computeContentHash(bytes: ByteArray): String = hexFormat.formatHex(MessageDigest.getInstance("SHA-256").digest(bytes))
 
         fun load(
             sourceFile: File,
@@ -98,16 +108,15 @@ class LoadedApk(
 
     private val classesByType: Map<String, ClassDef>
     private val methodsById: Map<String, Method>
-    private val methodsByJavaSignature: Map<String, Method>
+    private val methodsByJavaSignature: Map<String, Method> by lazy {
+        buildMethodJavaSignatureIndex(classList)
+    }
 
     val friendlyName: String
         get() = "$packageName / $versionName"
 
     private val _id: String by lazy {
-        MessageDigest
-            .getInstance("SHA-256")
-            .digest(this.sourceFile.absolutePath.toByteArray())
-            .joinToString("") { "%02x".format(it) }
+        computeContentHash(this.sourceFile.absolutePath.toByteArray())
     }
     val id: String
         get() = _id
@@ -143,10 +152,9 @@ class LoadedApk(
                 ).dexFile
                 .classes
                 .toList()
-        methodList = classList.flatMap { dexClass -> dexClass.methods.toList() }
+        methodList = classList.flatMap { dexClass -> dexClass.methods }
         classesByType = classList.associateBy { it.type }
         methodsById = methodList.associateBy { it.uniqueId }
-        methodsByJavaSignature = buildMethodJavaSignatureIndex(methodList)
         logger.info { "Loaded ${classList.size} classes and ${methodList.size} methods" }
     }
 
@@ -160,11 +168,15 @@ class LoadedApk(
         return methodsByJavaSignature[javaSignature]
     }
 
+    fun getMethodSmaliString(method: Method): String? {
+        val classDef = classesByType[method.definingClass] ?: return null
+        return method.toSmaliString(classDef)
+    }
+
     fun getMethodSmaliStringById(methodId: String): String? {
         logger.debug { "Searching for method string by ID: $methodId" }
         val method = getMethodById(methodId) ?: return null
-        val classDef = classesByType[method.definingClass] ?: return null
-        return method.toSmaliString(classDef)
+        return getMethodSmaliString(method)
     }
 
     /**
@@ -353,52 +365,59 @@ class LoadedApk(
             val originalClass = classesByType[classDef.type]
 
             if (originalClass != null) {
-                // Existing class that was proxied — compare methods bidirectionally
-                val originalMethodsById = originalClass.methods.associateBy { it.uniqueId }
-                val mutatedMethodsById = classDef.methods.associateBy { it.uniqueId }
+                if (classDef.areMethodsCreated) {
+                    // Existing class whose methods were accessed — compare methods bidirectionally
+                    val originalMethodsById = originalClass.methods.associateBy { it.uniqueId }
+                    val mutatedMethodsById = classDef.methods.associateBy { it.uniqueId }
+                    val originalClassDef by lazy { originalClass.toClassDefinition() }
+                    val mutatedClassDef by lazy { classDef.toClassDefinition() }
 
-                // Check mutated methods: modified or added
-                for (mutatedMethod in classDef.methods) {
-                    val originalMethod = originalMethodsById[mutatedMethod.uniqueId]
-                    if (originalMethod != null) {
-                        val originalSmali = originalMethod.toSmaliString(originalClass)
-                        val modifiedSmali = mutatedMethod.toSmaliString(classDef)
-                        if (originalSmali != null && modifiedSmali != null && originalSmali != modifiedSmali) {
-                            methodDiffs[mutatedMethod.uniqueId] =
-                                MethodDiff(
-                                    methodId = mutatedMethod.uniqueId,
-                                    originalSmali = originalSmali,
-                                    modifiedSmali = modifiedSmali,
-                                    changeKind = MethodChangeKind.Modified,
-                                )
-                        }
-                    } else {
-                        // Method exists in mutated class but not original → Added
-                        val modifiedSmali = mutatedMethod.toSmaliString(classDef)
-                        if (modifiedSmali != null) {
-                            methodDiffs[mutatedMethod.uniqueId] =
-                                MethodDiff(
-                                    methodId = mutatedMethod.uniqueId,
-                                    originalSmali = "",
-                                    modifiedSmali = modifiedSmali,
-                                    changeKind = MethodChangeKind.Added,
-                                )
+                    // Check mutated methods: modified or added
+                    for ((methodId, mutatedMethod) in mutatedMethodsById) {
+                        val originalMethod = originalMethodsById[methodId]
+                        if (originalMethod != null) {
+                            if (isUnchangedMutableMethod(mutatedMethod, originalMethod)) {
+                                continue
+                            }
+                            val originalSmali = originalMethod.toSmaliString(originalClassDef)
+                            val modifiedSmali = mutatedMethod.forWriting().toSmaliString(mutatedClassDef)
+                            if (originalSmali != null && modifiedSmali != null && originalSmali != modifiedSmali) {
+                                methodDiffs[methodId] =
+                                    MethodDiff(
+                                        methodId = methodId,
+                                        originalSmali = originalSmali,
+                                        modifiedSmali = modifiedSmali,
+                                        changeKind = MethodChangeKind.Modified,
+                                    )
+                            }
+                        } else {
+                            // Method exists in mutated class but not original → Added
+                            val modifiedSmali = mutatedMethod.forWriting().toSmaliString(mutatedClassDef)
+                            if (modifiedSmali != null) {
+                                methodDiffs[methodId] =
+                                    MethodDiff(
+                                        methodId = methodId,
+                                        originalSmali = "",
+                                        modifiedSmali = modifiedSmali,
+                                        changeKind = MethodChangeKind.Added,
+                                    )
+                            }
                         }
                     }
-                }
 
-                // Check for deleted methods: present in original but missing in mutated class
-                for (originalMethod in originalClass.methods) {
-                    if (originalMethod.uniqueId !in mutatedMethodsById) {
-                        val originalSmali = originalMethod.toSmaliString(originalClass)
-                        if (originalSmali != null) {
-                            methodDiffs[originalMethod.uniqueId] =
-                                MethodDiff(
-                                    methodId = originalMethod.uniqueId,
-                                    originalSmali = originalSmali,
-                                    modifiedSmali = "",
-                                    changeKind = MethodChangeKind.Deleted,
-                                )
+                    // Check for deleted methods: present in original but missing in mutated class
+                    for ((methodId, originalMethod) in originalMethodsById) {
+                        if (methodId !in mutatedMethodsById) {
+                            val originalSmali = originalMethod.toSmaliString(originalClassDef)
+                            if (originalSmali != null) {
+                                methodDiffs[methodId] =
+                                    MethodDiff(
+                                        methodId = methodId,
+                                        originalSmali = originalSmali,
+                                        modifiedSmali = "",
+                                        changeKind = MethodChangeKind.Deleted,
+                                    )
+                            }
                         }
                     }
                 }
@@ -418,12 +437,14 @@ class LoadedApk(
                 }
             } else {
                 // New class (extension or integration) — all methods are new
+                val mutatedClassDef = classDef.toClassDefinition()
                 for (mutatedMethod in classDef.methods) {
-                    val modifiedSmali = mutatedMethod.toSmaliString(classDef)
+                    val modifiedSmali = mutatedMethod.forWriting().toSmaliString(mutatedClassDef)
                     if (modifiedSmali != null) {
-                        methodDiffs[mutatedMethod.uniqueId] =
+                        val methodId = mutatedMethod.uniqueId
+                        methodDiffs[methodId] =
                             MethodDiff(
-                                methodId = mutatedMethod.uniqueId,
+                                methodId = methodId,
                                 originalSmali = "",
                                 modifiedSmali = modifiedSmali,
                                 changeKind = MethodChangeKind.Added,
@@ -484,20 +505,85 @@ class LoadedApk(
             fun read(
                 path: ResourcePath,
                 file: File,
-            ) = ResourceContent(
-                text = if (path.isXml) file.readText(Charsets.UTF_8) else null,
-                hash = computeContentHash(file),
-            )
+            ): ResourceContent =
+                if (path.isXml) {
+                    val bytes = file.readBytes()
+                    ResourceContent(
+                        text = bytes.toString(Charsets.UTF_8),
+                        hash = computeContentHash(bytes),
+                    )
+                } else {
+                    ResourceContent(
+                        text = null,
+                        hash = computeContentHash(file),
+                    )
+                }
         }
     }
 }
 
-private fun buildMethodJavaSignatureIndex(methods: List<Method>): Map<String, Method> =
+private fun isUnchangedMutableMethod(
+    mutated: MutableMethod,
+    original: Method,
+): Boolean {
+    if (mutated.isImplementationCreated) return false
+    val source = mutated.sourceMethod as? DexBackedMethod ?: return false
+    if (source.definingClass != original.definingClass ||
+        source.name != original.name ||
+        source.returnType != original.returnType ||
+        source.parameterTypes != original.parameterTypes
+    ) {
+        return false
+    }
+    if (mutated.accessFlags != original.accessFlags) return false
+    if (mutated.annotations != original.annotations) return false
+    if (mutated.hiddenApiRestrictions != original.hiddenApiRestrictions) return false
+    return hasSameParameterMetadata(mutated.parameters, original.parameters)
+}
+
+private fun hasSameParameterMetadata(
+    a: List<MethodParameter>,
+    b: List<MethodParameter>,
+): Boolean {
+    if (a.size != b.size) return false
+    for (i in a.indices) {
+        val pa = a[i]
+        val pb = b[i]
+        if (pa.type != pb.type || pa.name != pb.name || pa.annotations != pb.annotations) {
+            return false
+        }
+    }
+    return true
+}
+
+private fun buildMethodJavaSignatureIndex(classes: List<ClassDef>): Map<String, Method> =
     buildMap {
-        for (method in methods) {
-            val signature = method.javaSignature
-            if (signature !in this) {
-                put(signature, method)
+        val nestedTypeCache = HashMap<String, String>()
+        for (classDef in classes) {
+            val className =
+                nestedTypeCache.getOrPut(classDef.type) {
+                    dexToJavaNameWithNestedClasses(classDef.type)
+                }
+            for (method in classDef.methods) {
+                val signature =
+                    buildString {
+                        append(className)
+                        append('.')
+                        append(method.name)
+                        append('(')
+                        var first = true
+                        for (param in method.parameterTypes) {
+                            if (!first) append(", ")
+                            first = false
+                            val paramStr = param.toString()
+                            append(nestedTypeCache.getOrPut(paramStr) { dexToJavaNameWithNestedClasses(paramStr) })
+                        }
+                        append(')')
+                        append(method.javaReturnType)
+                    }
+                if (signature !in this) {
+                    put(signature, method)
+                }
             }
         }
     }

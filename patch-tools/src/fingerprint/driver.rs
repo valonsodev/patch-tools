@@ -6,11 +6,12 @@
 use crate::types::{InstructionFeature, MethodFingerprintDto};
 use itertools::{Either, Itertools};
 use rayon::prelude::*;
-use std::collections::HashSet;
+use rustc_hash::FxHashSet;
 
 use super::candidates::{
     Candidate, SemanticFingerprint, SignatureCombo, build_fingerprint, to_semantic,
 };
+use super::tokens::{InstructionToken, feature_to_token};
 use super::variants::expand_variants;
 
 pub(super) const MAX_EMITTED_FINGERPRINTS: usize = 5000;
@@ -20,10 +21,10 @@ const FINGERPRINT_BATCH_SIZE: usize = 4096;
 /// common (cross-APK) variants. Must be `Sync`: uniqueness is checked in
 /// parallel with rayon.
 pub(super) trait SearchStrategy: Sync {
-    /// Whether an expanded instruction variant is eligible for this search. The
-    /// single-method search accepts everything; the common search keeps only
-    /// variants present in every target.
-    fn variant_accepted(&self, variant: &[InstructionFeature]) -> bool;
+    /// Whether an expanded instruction variant's tokens are eligible for this
+    /// search. The single-method search accepts everything; the common search
+    /// keeps only variants present in every target.
+    fn variant_accepted(&self, tokens: &[InstructionToken]) -> bool;
 
     /// Whether `semantic` uniquely identifies the search target(s).
     fn is_unique(&self, semantic: &SemanticFingerprint) -> bool;
@@ -33,7 +34,11 @@ pub(super) struct FingerprintSearch<S: SearchStrategy> {
     strategy: S,
     sig_combos: Vec<SignatureCombo>,
     sorted_instructions: Vec<InstructionFeature>,
-    seen: HashSet<SemanticFingerprint>,
+    state: SearchState,
+}
+
+struct SearchState {
+    seen: FxHashSet<SemanticFingerprint>,
     results: Vec<MethodFingerprintDto>,
     batch: Vec<Candidate>,
 }
@@ -48,22 +53,25 @@ impl<S: SearchStrategy> FingerprintSearch<S> {
             strategy,
             sig_combos,
             sorted_instructions,
-            seen: HashSet::new(),
-            results: Vec::new(),
-            batch: Vec::with_capacity(FINGERPRINT_BATCH_SIZE),
+            state: SearchState {
+                seen: FxHashSet::default(),
+                results: Vec::new(),
+                batch: Vec::with_capacity(FINGERPRINT_BATCH_SIZE),
+            },
         }
     }
 
     /// Search fingerprints in ascending size order until every size is exhausted
     /// or the emission cap is hit, then return the collected fingerprints.
     pub(super) fn run(mut self) -> Vec<MethodFingerprintDto> {
-        for total_size in 1..=self.max_total_size() {
+        let max_total = self.max_total_size();
+        for total_size in 1..=max_total {
             if self.collect_total_size(total_size) {
                 break;
             }
         }
-        self.flush_batch();
-        self.results
+        self.state.flush_batch(&self.strategy, &self.sig_combos);
+        self.state.results
     }
 
     fn max_total_size(&self) -> usize {
@@ -77,8 +85,7 @@ impl<S: SearchStrategy> FingerprintSearch<S> {
     }
 
     fn collect_total_size(&mut self, total_size: usize) -> bool {
-        for combo_idx in 0..self.sig_combos.len() {
-            let sig_combo = self.sig_combos[combo_idx].clone();
+        for (combo_idx, sig_combo) in self.sig_combos.iter().enumerate() {
             let Some(instr_size) = total_size.checked_sub(sig_combo.size()) else {
                 continue;
             };
@@ -86,23 +93,36 @@ impl<S: SearchStrategy> FingerprintSearch<S> {
                 continue;
             }
 
-            if self.collect_instruction_size(total_size, combo_idx, &sig_combo, instr_size) {
+            if self.state.collect_instruction_size(
+                &self.strategy,
+                &self.sig_combos,
+                &self.sorted_instructions,
+                total_size,
+                combo_idx,
+                sig_combo,
+                instr_size,
+            ) {
                 return true;
             }
         }
 
-        self.flush_batch();
-        self.results.len() >= MAX_EMITTED_FINGERPRINTS
+        self.state.flush_batch(&self.strategy, &self.sig_combos);
+        self.state.results.len() >= MAX_EMITTED_FINGERPRINTS
     }
+}
 
-    fn collect_instruction_size(
+impl SearchState {
+    #[allow(clippy::too_many_arguments)]
+    fn collect_instruction_size<S: SearchStrategy>(
         &mut self,
+        strategy: &S,
+        sig_combos: &[SignatureCombo],
+        sorted_instructions: &[InstructionFeature],
         total_size: usize,
         combo_idx: usize,
         sig_combo: &SignatureCombo,
         instr_size: usize,
     ) -> bool {
-        let sorted_instructions = self.sorted_instructions.clone();
         let effective_rt = sig_combo.effective_return_type();
         let instr_combos = if instr_size == 0 {
             Either::Left(std::iter::once(Vec::new()))
@@ -113,10 +133,12 @@ impl<S: SearchStrategy> FingerprintSearch<S> {
         for mut instr_combo in instr_combos {
             instr_combo.sort_by_key(|f| f.index);
             if self.collect_variants(
+                strategy,
+                sig_combos,
                 total_size,
                 combo_idx,
                 sig_combo,
-                effective_rt.as_deref(),
+                effective_rt,
                 &instr_combo,
             ) {
                 return true;
@@ -126,8 +148,11 @@ impl<S: SearchStrategy> FingerprintSearch<S> {
         false
     }
 
-    fn collect_variants(
+    #[allow(clippy::too_many_arguments)]
+    fn collect_variants<S: SearchStrategy>(
         &mut self,
+        strategy: &S,
+        sig_combos: &[SignatureCombo],
         total_size: usize,
         combo_idx: usize,
         sig_combo: &SignatureCombo,
@@ -135,7 +160,8 @@ impl<S: SearchStrategy> FingerprintSearch<S> {
         instr_combo: &[&InstructionFeature],
     ) -> bool {
         for variant in expand_variants(instr_combo) {
-            if !self.strategy.variant_accepted(&variant) {
+            let tokens: Vec<InstructionToken> = variant.iter().map(feature_to_token).collect();
+            if !strategy.variant_accepted(&tokens) {
                 continue;
             }
 
@@ -143,22 +169,22 @@ impl<S: SearchStrategy> FingerprintSearch<S> {
                 effective_rt,
                 sig_combo.access_flags,
                 sig_combo.parameters.as_deref(),
-                &variant,
+                tokens,
             );
 
-            if !self.seen.insert(semantic.clone()) {
+            if self.seen.contains(&semantic) {
                 continue;
             }
+            self.seen.insert(semantic.clone());
 
             self.batch.push(Candidate {
                 semantic,
                 combo_idx,
-                effective_rt: effective_rt.map(str::to_owned),
                 variant,
             });
 
             if self.batch.len() >= FINGERPRINT_BATCH_SIZE {
-                self.flush_batch();
+                self.flush_batch(strategy, sig_combos);
                 if total_size > 1 && self.results.len() >= MAX_EMITTED_FINGERPRINTS {
                     return true;
                 }
@@ -168,13 +194,12 @@ impl<S: SearchStrategy> FingerprintSearch<S> {
         false
     }
 
-    fn flush_batch(&mut self) {
+    fn flush_batch<S: SearchStrategy>(&mut self, strategy: &S, sig_combos: &[SignatureCombo]) {
         if self.batch.is_empty() {
             return;
         }
 
         let candidates = std::mem::take(&mut self.batch);
-        let strategy = &self.strategy;
         let unique: Vec<Candidate> = candidates
             .into_par_iter()
             .filter(|candidate| strategy.is_unique(&candidate.semantic))
@@ -182,8 +207,8 @@ impl<S: SearchStrategy> FingerprintSearch<S> {
 
         for candidate in unique {
             self.results.push(build_fingerprint(
-                &self.sig_combos[candidate.combo_idx],
-                candidate.effective_rt.as_ref(),
+                &sig_combos[candidate.combo_idx],
+                candidate.semantic.return_type,
                 candidate.variant,
             ));
         }

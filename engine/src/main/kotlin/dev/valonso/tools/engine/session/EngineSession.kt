@@ -129,11 +129,11 @@ class EngineSession(
         runBlocking {
             stateMutex.withLock {
                 val apk = resolveApkLocked(apkId) ?: return@withLock null
-                val resolvedMethodId =
-                    apk.getMethodById(methodId)?.let { methodId }
-                        ?: apk.getMethodByJavaSignature(methodId)?.uniqueId
+                val method =
+                    apk.getMethodById(methodId)
+                        ?: apk.getMethodByJavaSignature(methodId)
                         ?: return@withLock null
-                apk.getMethodSmaliStringById(resolvedMethodId)
+                apk.getMethodSmaliString(method)
             }
         }
 

@@ -1,5 +1,6 @@
 use std::cmp::{Ordering, min};
 use std::collections::BinaryHeap;
+use std::collections::hash_map::Entry;
 use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 
@@ -9,6 +10,8 @@ use super::syntax_delimiters::SyntaxDelimiters;
 use super::syntax_tree::{SyntaxHint, SyntaxTree, SyntaxTreeCursor};
 
 type Neighbours<'a> = heapless::Vec<(SyntaxEdge, SyntaxVertex<'a>), 8, u8>;
+type DijkstraStates<'a> =
+    FxHashMap<SyntaxVertex<'a>, (u32, Option<(SyntaxVertex<'a>, SyntaxEdge)>)>;
 
 #[derive(Debug, Clone)]
 pub(crate) struct SyntaxPath<'a> {
@@ -56,7 +59,7 @@ impl Ord for SyntaxPath<'_> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct SyntaxVertex<'a> {
     pub(crate) lhs: SyntaxTreeCursor<'a>,
     pub(crate) rhs: SyntaxTreeCursor<'a>,
@@ -515,40 +518,48 @@ pub(crate) fn shortest_path_from<'a>(
 
     let start = SyntaxVertex::new(lhs_cursor, rhs_cursor, SyntaxDelimiters::default());
     let mut heap: BinaryHeap<HeapEntry<'a>> = BinaryHeap::new();
-    let mut dist: FxHashMap<SyntaxVertex<'a>, u32> = FxHashMap::default();
-    let mut parent: FxHashMap<SyntaxVertex<'a>, (SyntaxVertex<'a>, SyntaxEdge)> =
-        FxHashMap::default();
+    // Single table holding best known cost and parent pointer per vertex.
+    let mut states: DijkstraStates<'a> = FxHashMap::default();
 
-    dist.insert(start.clone(), 0);
+    states.insert(start, (0, None));
     heap.push(HeapEntry {
         cost: 0,
-        vertex: start.clone(),
+        vertex: start,
     });
 
     while let Some(HeapEntry { cost, vertex }) = heap.pop() {
         if vertex.is_end() {
-            return Some(SyntaxRoute(reconstruct_route(&parent, &start, vertex)));
+            return Some(SyntaxRoute(reconstruct_route(&states, start, vertex)));
         }
 
         // Skip stale heap entries (a shorter path to this vertex was found later).
-        if dist.get(&vertex).copied() != Some(cost) {
+        if states.get(&vertex).map(|&(best_cost, _)| best_cost) != Some(cost) {
             continue;
         }
 
-        if dist.len() > graph_limit {
+        if states.len() > graph_limit {
             return None;
         }
 
         for (edge, next) in vertex.neighbours() {
             let next_cost = cost + edge.cost();
-            let existing = dist.get(&next).copied().unwrap_or(u32::MAX);
-            if next_cost < existing {
-                dist.insert(next.clone(), next_cost);
-                parent.insert(next.clone(), (vertex.clone(), edge));
-                heap.push(HeapEntry {
-                    cost: next_cost,
-                    vertex: next,
-                });
+            match states.entry(next) {
+                Entry::Occupied(mut entry) => {
+                    if next_cost < entry.get().0 {
+                        entry.insert((next_cost, Some((vertex, edge))));
+                        heap.push(HeapEntry {
+                            cost: next_cost,
+                            vertex: next,
+                        });
+                    }
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert((next_cost, Some((vertex, edge))));
+                    heap.push(HeapEntry {
+                        cost: next_cost,
+                        vertex: next,
+                    });
+                }
             }
         }
     }
@@ -557,30 +568,30 @@ pub(crate) fn shortest_path_from<'a>(
 }
 
 fn reconstruct_route<'a>(
-    parent: &FxHashMap<SyntaxVertex<'a>, (SyntaxVertex<'a>, SyntaxEdge)>,
-    start: &SyntaxVertex<'a>,
+    states: &DijkstraStates<'a>,
+    start: SyntaxVertex<'a>,
     goal: SyntaxVertex<'a>,
 ) -> Vec<SyntaxPath<'a>> {
     let mut reverse_path: Vec<(SyntaxVertex<'a>, SyntaxEdge)> = Vec::new();
     let mut current = goal;
-    while current != *start {
-        let Some((prev, edge)) = parent.get(&current) else {
+    while current != start {
+        let Some(&(prev, edge)) = states.get(&current).and_then(|(_, p)| p.as_ref()) else {
             break;
         };
-        reverse_path.push((current.clone(), *edge));
-        current = prev.clone();
+        reverse_path.push((current, edge));
+        current = prev;
     }
     reverse_path.reverse();
 
     let mut route = Vec::with_capacity(reverse_path.len());
     let mut cumulative_cost = 0u32;
-    let mut from = start.clone();
+    let mut from = start;
     for (into, edge) in reverse_path {
         cumulative_cost += edge.cost();
         route.push(SyntaxPath {
             from: Some(from),
             edge: Some(edge),
-            into: into.clone(),
+            into,
             cost: cumulative_cost,
         });
         from = into;

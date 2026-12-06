@@ -89,39 +89,37 @@ fn render_event(event: &EngineEvent, fmt: &dyn Formatter) -> RenderOutput {
     output
 }
 
-#[derive(Clone)]
-struct ItemResultEntry {
-    apk_id: String,
-    item_id: String,
-    result: EngineResult,
+struct ItemResultEntry<'a> {
+    apk_id: &'a str,
+    item_id: &'a str,
+    result: &'a EngineResult,
 }
 
-struct ItemApkGroup {
-    apk_id: String,
-    items: Vec<ItemGroup>,
+struct ItemApkGroup<'a> {
+    apk_id: &'a str,
+    items: Vec<ItemGroup<'a>>,
 }
 
-struct ItemGroup {
-    item_id: String,
-    results: Vec<EngineResult>,
+struct ItemGroup<'a> {
+    item_id: &'a str,
+    results: Vec<&'a EngineResult>,
 }
 
-#[derive(Clone)]
-struct ScriptOutputEntry {
-    item_id: Option<String>,
-    apk_label: Option<String>,
-    text: String,
+struct ScriptOutputEntry<'a> {
+    item_id: Option<&'a str>,
+    apk_label: Option<&'a str>,
+    text: &'a str,
 }
 
-struct ScriptOutputGroup {
-    item_id: Option<String>,
-    apk_label: Option<String>,
-    lines: Vec<String>,
+struct ScriptOutputGroup<'a> {
+    item_id: Option<&'a str>,
+    apk_label: Option<&'a str>,
+    lines: Vec<&'a str>,
 }
 
 enum ExecutionRenderBlock<'a> {
-    ItemResults(Vec<ItemResultEntry>),
-    ScriptOutput(Vec<ScriptOutputEntry>),
+    ItemResults(Vec<ItemResultEntry<'a>>),
+    ScriptOutput(Vec<ScriptOutputEntry<'a>>),
     Event(&'a EngineEvent),
 }
 
@@ -136,20 +134,20 @@ fn build_execution_render_plan(events: &[EngineEvent]) -> Vec<ExecutionRenderBlo
             engine_event::Kind::ItemResult(item_result) => {
                 if let Some(result) = item_result.result.as_ref() {
                     pending_item_results.push(ItemResultEntry {
-                        apk_id: item_result.apk_id.clone(),
-                        item_id: item_result.item_id.clone(),
-                        result: result.clone(),
+                        apk_id: &item_result.apk_id,
+                        item_id: &item_result.item_id,
+                        result,
                     });
                 }
             }
             engine_event::Kind::ScriptOutput(script_output) => {
                 pending_script_output.push(ScriptOutputEntry {
-                    item_id: script_output.item_id.clone(),
+                    item_id: script_output.item_id.as_deref(),
                     apk_label: script_output
                         .apk_label
-                        .clone()
-                        .or_else(|| script_output.apk_id.clone()),
-                    text: script_output.text.clone(),
+                        .as_deref()
+                        .or(script_output.apk_id.as_deref()),
+                    text: &script_output.text,
                 });
             }
             engine_event::Kind::RunCompleted(_) => tail_events.push(event),
@@ -177,10 +175,10 @@ fn build_execution_render_plan(events: &[EngineEvent]) -> Vec<ExecutionRenderBlo
     blocks
 }
 
-fn flush_execution_render_buffers(
-    blocks: &mut Vec<ExecutionRenderBlock<'_>>,
-    pending_item_results: &mut Vec<ItemResultEntry>,
-    pending_script_output: &mut Vec<ScriptOutputEntry>,
+fn flush_execution_render_buffers<'a>(
+    blocks: &mut Vec<ExecutionRenderBlock<'a>>,
+    pending_item_results: &mut Vec<ItemResultEntry<'a>>,
+    pending_script_output: &mut Vec<ScriptOutputEntry<'a>>,
 ) {
     if !pending_item_results.is_empty() {
         blocks.push(ExecutionRenderBlock::ItemResults(std::mem::take(
@@ -195,7 +193,7 @@ fn flush_execution_render_buffers(
     }
 }
 
-fn render_item_result_groups(entries: &[ItemResultEntry], fmt: &dyn Formatter) -> RenderOutput {
+fn render_item_result_groups(entries: &[ItemResultEntry<'_>], fmt: &dyn Formatter) -> RenderOutput {
     let mut output = RenderOutput::default();
     if entries.is_empty() {
         return output;
@@ -213,7 +211,7 @@ fn render_item_result_groups(entries: &[ItemResultEntry], fmt: &dyn Formatter) -
             first_apk = false;
             output.push_stdout(fmt.heading(2, &format!("APK `{apk_id}`")));
         } else {
-            output.push_stdout(format!("{}\n", style::bold(&apk_id)));
+            output.push_stdout(format!("{}\n", style::bold(apk_id)));
         }
         let mut first_item = true;
         for ItemGroup { item_id, results } in items {
@@ -222,13 +220,11 @@ fn render_item_result_groups(entries: &[ItemResultEntry], fmt: &dyn Formatter) -
                     output.push_stdout(fmt.separator());
                 }
                 first_item = false;
-                output.push_stdout(fmt.heading(3, &item_id));
+                output.push_stdout(fmt.heading(3, item_id));
             } else {
-                output.push_stdout(format!("  {}\n", style::bold(&item_id)));
+                output.push_stdout(format!("  {}\n", style::bold(item_id)));
             }
-            for result in &results {
-                output.extend(render_grouped_result(result, fmt));
-            }
+            output.extend(render_item_results(&results, fmt));
             if is_md {
                 output.push_stdout("\n");
             }
@@ -238,8 +234,8 @@ fn render_item_result_groups(entries: &[ItemResultEntry], fmt: &dyn Formatter) -
     output
 }
 
-fn group_item_results(entries: &[ItemResultEntry]) -> Vec<ItemApkGroup> {
-    let mut groups = Vec::<ItemApkGroup>::new();
+fn group_item_results<'a>(entries: &[ItemResultEntry<'a>]) -> Vec<ItemApkGroup<'a>> {
+    let mut groups = Vec::<ItemApkGroup<'a>>::new();
 
     for entry in entries {
         let apk_index = groups
@@ -247,7 +243,7 @@ fn group_item_results(entries: &[ItemResultEntry]) -> Vec<ItemApkGroup> {
             .position(|group| group.apk_id == entry.apk_id)
             .unwrap_or_else(|| {
                 groups.push(ItemApkGroup {
-                    apk_id: entry.apk_id.clone(),
+                    apk_id: entry.apk_id,
                     items: Vec::new(),
                 });
                 groups.len() - 1
@@ -259,7 +255,7 @@ fn group_item_results(entries: &[ItemResultEntry]) -> Vec<ItemApkGroup> {
             .position(|group| group.item_id == entry.item_id)
             .unwrap_or_else(|| {
                 groups[apk_index].items.push(ItemGroup {
-                    item_id: entry.item_id.clone(),
+                    item_id: entry.item_id,
                     results: Vec::new(),
                 });
                 groups[apk_index].items.len() - 1
@@ -267,10 +263,73 @@ fn group_item_results(entries: &[ItemResultEntry]) -> Vec<ItemApkGroup> {
 
         groups[apk_index].items[item_index]
             .results
-            .push(entry.result.clone());
+            .push(entry.result);
     }
 
     groups
+}
+
+fn render_item_results(results: &[&EngineResult], fmt: &dyn Formatter) -> RenderOutput {
+    if let [first, second] = results
+        && let (
+            engine_result::Kind::BytecodeDiffResult(bytecode),
+            engine_result::Kind::ResourcePatchResult(resources),
+        ) = (first.kind_ref(), second.kind_ref())
+    {
+        return render_patch_results(bytecode, resources, fmt);
+    }
+
+    let mut output = RenderOutput::default();
+    for result in results {
+        output.extend(render_grouped_result(result, fmt));
+    }
+    output
+}
+
+fn render_patch_results(
+    bytecode: &crate::types::EngineResultBytecodeDiffResult,
+    resources: &crate::types::EngineResultResourcePatchResult,
+    fmt: &dyn Formatter,
+) -> RenderOutput {
+    let is_md = fmt.is_markdown();
+    let mut output = RenderOutput::default();
+
+    match (
+        render_bytecode_diff(bytecode, fmt),
+        render_resource_patch(resources, fmt),
+    ) {
+        (Some(bytecode_output), Some(resource_output)) => {
+            output.extend(bytecode_output);
+            if !is_md {
+                output.push_stdout("\n");
+            }
+            output.extend(resource_output);
+            if !is_md {
+                output.push_stdout("\n");
+            }
+        }
+        (Some(bytecode_output), None) => {
+            output.extend(bytecode_output);
+            if !is_md {
+                output.push_stdout("\n");
+            }
+            output.extend(render_empty_resource_changes(fmt));
+        }
+        (None, Some(resource_output)) => {
+            output.extend(resource_output);
+            if !is_md {
+                output.push_stdout("\n");
+            }
+        }
+        (None, None) => {
+            output.push_stdout(fmt.no_changes_msg());
+            if !is_md {
+                output.push_stdout("\n");
+            }
+        }
+    }
+
+    output
 }
 
 fn render_grouped_result(result: &EngineResult, fmt: &dyn Formatter) -> RenderOutput {
@@ -279,13 +338,15 @@ fn render_grouped_result(result: &EngineResult, fmt: &dyn Formatter) -> RenderOu
         engine_result::Kind::FingerprintMatches(payload) => {
             render_fingerprint_matches(payload, fmt)
         }
-        engine_result::Kind::BytecodeDiffResult(payload) => render_bytecode_diff(payload, fmt),
-        engine_result::Kind::ResourcePatchResult(payload)
-            if !payload.resource_changes.iter().any(is_visible_resource_change) =>
-        {
-            return render_empty_resource_changes(fmt);
+        engine_result::Kind::BytecodeDiffResult(payload) => {
+            render_bytecode_diff(payload, fmt).unwrap_or_else(|| stdout_only(fmt.no_changes_msg()))
         }
-        engine_result::Kind::ResourcePatchResult(payload) => render_resource_patch(payload, fmt),
+        engine_result::Kind::ResourcePatchResult(payload) => {
+            let Some(output) = render_resource_patch(payload, fmt) else {
+                return render_empty_resource_changes(fmt);
+            };
+            output
+        }
         engine_result::Kind::GenericResult(payload) => render_generic_result(payload, fmt),
         engine_result::Kind::ItemError(payload) => render_item_error(payload, fmt),
     };
@@ -353,7 +414,7 @@ fn render_fingerprint_matches(
 fn render_bytecode_diff(
     payload: &crate::types::EngineResultBytecodeDiffResult,
     fmt: &dyn Formatter,
-) -> RenderOutput {
+) -> Option<RenderOutput> {
     let mut output = RenderOutput::default();
     let mut rendered_any = false;
 
@@ -393,11 +454,7 @@ fn render_bytecode_diff(
         ));
     }
 
-    if !rendered_any {
-        output.push_stdout(fmt.no_changes_msg());
-    }
-
-    output
+    rendered_any.then_some(output)
 }
 
 fn render_empty_resource_changes(fmt: &dyn Formatter) -> RenderOutput {
@@ -411,15 +468,31 @@ fn render_empty_resource_changes(fmt: &dyn Formatter) -> RenderOutput {
 fn render_resource_patch(
     payload: &crate::types::EngineResultResourcePatchResult,
     fmt: &dyn Formatter,
-) -> RenderOutput {
+) -> Option<RenderOutput> {
     let mut output = RenderOutput::default();
+    let mut rendered_any = false;
     let is_md = fmt.is_markdown();
 
-    for change in payload
-        .resource_changes
-        .iter()
-        .filter(|change| is_visible_resource_change(change))
-    {
+    for change in &payload.resource_changes {
+        let modified_diff = match (
+            change.original_content.as_deref(),
+            change.modified_content.as_deref(),
+        ) {
+            (Some(original), Some(modified)) if diff::is_xml_path(&change.relative_path) => {
+                let Some(diff_text) =
+                    diff::render_xml_diff_if_changed(original, modified, fmt.render_mode())
+                else {
+                    continue;
+                };
+                Some(diff_text)
+            }
+            (Some(original), Some(modified)) => {
+                Some(diff::render_diff(original, modified, 3, fmt.render_mode()))
+            }
+            _ => None,
+        };
+
+        rendered_any = true;
         let kind = resource_change_kind_label(change);
         if is_md {
             output.push_stdout(format!("#### `{}` ({})\n\n", change.relative_path, kind));
@@ -430,26 +503,24 @@ fn render_resource_patch(
                 kind
             ));
         }
-        render_resource_change_content(change, fmt, &mut output);
-    }
 
-    output
-}
-
-/// Whether a change is more than an XML file written out again without changing what it holds.
-fn is_visible_resource_change(change: &crate::types::ResourceChangeDto) -> bool {
-    match (
-        change.original_content.as_deref(),
-        change.modified_content.as_deref(),
-    ) {
-        (Some(original), Some(modified)) if diff::is_xml_path(&change.relative_path) => {
-            !diff::xml_equivalent(original, modified)
+        if let Some(diff_text) = modified_diff {
+            if !diff_text.is_empty() {
+                if is_md {
+                    output.push_stdout(fmt.diff_block(&diff_text));
+                } else {
+                    output.push_stdout(indented_block(&diff_text, "    "));
+                }
+            }
+        } else {
+            render_unmodified_pair_resource_content(change, fmt, &mut output);
         }
-        _ => true,
     }
+
+    rendered_any.then_some(output)
 }
 
-fn render_resource_change_content(
+fn render_unmodified_pair_resource_content(
     change: &crate::types::ResourceChangeDto,
     fmt: &dyn Formatter,
     output: &mut RenderOutput,
@@ -459,9 +530,6 @@ fn render_resource_change_content(
         change.original_content.as_ref(),
         change.modified_content.as_ref(),
     ) {
-        (Some(original), Some(modified)) => {
-            render_modified_resource(change, original, modified, fmt, output);
-        }
         (None, Some(content)) if is_md => output.push_stdout(fmt.code_block("xml", content)),
         (Some(content), None) if is_md => {
             output.push_stdout("(deleted)\n");
@@ -469,30 +537,6 @@ fn render_resource_change_content(
         }
         (None, None) if is_md => render_binary_resource_change(change, output),
         _ => {}
-    }
-}
-
-fn render_modified_resource(
-    change: &crate::types::ResourceChangeDto,
-    original: &str,
-    modified: &str,
-    fmt: &dyn Formatter,
-    output: &mut RenderOutput,
-) {
-    let is_md = fmt.is_markdown();
-    let diff_text = if diff::is_xml_path(&change.relative_path) {
-        diff::render_xml_diff(original, modified, 3, fmt.render_mode())
-    } else {
-        diff::render_diff(original, modified, 3, fmt.render_mode())
-    };
-
-    if diff_text.is_empty() {
-        return;
-    }
-    if is_md {
-        output.push_stdout(fmt.diff_block(&diff_text));
-    } else {
-        output.push_stdout(indented_block(&diff_text, "    "));
     }
 }
 
@@ -541,20 +585,20 @@ fn render_item_error(
     }
 }
 
-fn group_script_output(entries: &[ScriptOutputEntry]) -> Vec<ScriptOutputGroup> {
+fn group_script_output<'a>(entries: &[ScriptOutputEntry<'a>]) -> Vec<ScriptOutputGroup<'a>> {
     entries
         .iter()
-        .chunk_by(|entry| (entry.item_id.as_deref(), entry.apk_label.as_deref()))
+        .chunk_by(|entry| (entry.item_id, entry.apk_label))
         .into_iter()
         .map(|((item_id, apk_label), group)| ScriptOutputGroup {
-            item_id: item_id.map(str::to_owned),
-            apk_label: apk_label.map(str::to_owned),
-            lines: group.map(|entry| entry.text.clone()).collect(),
+            item_id,
+            apk_label,
+            lines: group.map(|entry| entry.text).collect(),
         })
         .collect()
 }
 
-fn render_script_output(entries: &[ScriptOutputEntry], fmt: &dyn Formatter) -> String {
+fn render_script_output(entries: &[ScriptOutputEntry<'_>], fmt: &dyn Formatter) -> String {
     if entries.is_empty() {
         return String::new();
     }
@@ -570,7 +614,7 @@ fn render_script_output(entries: &[ScriptOutputEntry], fmt: &dyn Formatter) -> S
     }
 
     for group in group_script_output(entries) {
-        let title = match (&group.item_id, &group.apk_label) {
+        let title = match (group.item_id, group.apk_label) {
             (Some(item_id), Some(apk_label)) => format!("{item_id} / {apk_label}"),
             _ => "Initial evaluation".to_string(),
         };

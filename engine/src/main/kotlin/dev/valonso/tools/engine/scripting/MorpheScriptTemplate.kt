@@ -36,7 +36,9 @@ private val morpheScriptTemplateLogger = KotlinLogging.logger("MorpheScriptTempl
 
 @Target(AnnotationTarget.FILE)
 @Repeatable
-annotation class Import(vararg val paths: String)
+annotation class Import(
+    vararg val paths: String,
+)
 
 @KotlinScript(
     displayName = "Morphe Script",
@@ -56,11 +58,13 @@ object MorpheScriptWithMavenDepsConfiguration :
             // Use java.class.path directly instead of scanning classloaders.
             // In JNI-embedded JVMs the AppClassLoader isn't a URLClassLoader,
             // causing NPE in dependenciesFromClassloader.
-            val classPath = System.getProperty("java.class.path")
-                ?.split(File.pathSeparator)
-                ?.map { File(it) }
-                ?.filter { it.exists() }
-                ?: emptyList()
+            val classPath =
+                System
+                    .getProperty("java.class.path")
+                    ?.split(File.pathSeparator)
+                    ?.map { File(it) }
+                    ?.filter { it.exists() }
+                    ?: emptyList()
             if (classPath.isNotEmpty()) {
                 dependencies(JvmDependency(classPath))
             } else {

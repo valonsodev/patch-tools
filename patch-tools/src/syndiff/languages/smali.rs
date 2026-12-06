@@ -1,7 +1,12 @@
+use std::cell::RefCell;
 use std::ops::Range;
 
 use super::super::merge_ranges;
 use super::super::syntax_tree::{BuildTreeOptions, SyntaxTree, build_tree};
+
+thread_local! {
+    static SMALI_PARSER: RefCell<Option<tree_sitter::Parser>> = const { RefCell::new(None) };
+}
 
 /// Tree-sitter node kinds skipped at parse time because their byte ranges are
 /// noise in a method-level diff (jump targets and source-line directives that
@@ -16,11 +21,16 @@ const EXCLUDED_NODE_TYPES: &[&str] = &["jmp_label", "label", "line_directive"];
 const ATOMIC_NODE_TYPES: &[&str] = &["class_identifier", "array_type"];
 
 pub(crate) fn parse(source: &str) -> Option<SyntaxTree<'_>> {
-    let mut parser = tree_sitter::Parser::new();
-    let language = tree_sitter_smali::LANGUAGE.into();
-    parser.set_language(&language).ok()?;
-
-    let tree = parser.parse(source, None)?;
+    let tree = SMALI_PARSER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            let mut parser = tree_sitter::Parser::new();
+            let language = tree_sitter_smali::LANGUAGE.into();
+            parser.set_language(&language).ok()?;
+            *slot = Some(parser);
+        }
+        slot.as_mut()?.parse(source, None)
+    })?;
     if tree.root_node().has_error() {
         return None;
     }
@@ -68,21 +78,21 @@ fn promote_opcode_change_lines(source: &str, ranges: Vec<Range<usize>>) -> Vec<R
 
     let mut promoted_lines: Vec<bool> = vec![false; line_starts.len()];
     let mut any_promoted = false;
+    let mut line_idx = 0usize;
     for range in &ranges {
-        for (line_index, (_, content_range, opcode_range)) in line_starts.iter().enumerate() {
-            if range.start >= content_range.end {
-                continue;
-            }
-            if range.end <= content_range.start {
-                break;
-            }
-            if let Some(opcode_range) = opcode_range
+        while line_idx < line_starts.len() && line_starts[line_idx].1.end <= range.start {
+            line_idx += 1;
+        }
+        let mut scan = line_idx;
+        while scan < line_starts.len() && line_starts[scan].1.start < range.end {
+            if let Some(ref opcode_range) = line_starts[scan].2
                 && range.start < opcode_range.end
                 && opcode_range.start < range.end
             {
-                promoted_lines[line_index] = true;
+                promoted_lines[scan] = true;
                 any_promoted = true;
             }
+            scan += 1;
         }
     }
 
@@ -92,18 +102,18 @@ fn promote_opcode_change_lines(source: &str, ranges: Vec<Range<usize>>) -> Vec<R
 
     let mut emitted_full_line: Vec<bool> = vec![false; line_starts.len()];
     let mut output: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    let mut line_idx = 0usize;
 
     for range in ranges {
-        for (line_index, (_, content_range, _)) in line_starts.iter().enumerate() {
-            if range.start >= content_range.end {
-                continue;
-            }
-            if range.end <= content_range.start {
-                break;
-            }
-            if promoted_lines[line_index] {
-                if !emitted_full_line[line_index] {
-                    emitted_full_line[line_index] = true;
+        while line_idx < line_starts.len() && line_starts[line_idx].1.end <= range.start {
+            line_idx += 1;
+        }
+        let mut scan = line_idx;
+        while scan < line_starts.len() && line_starts[scan].1.start < range.end {
+            let content_range = &line_starts[scan].1;
+            if promoted_lines[scan] {
+                if !emitted_full_line[scan] {
+                    emitted_full_line[scan] = true;
                     output.push(content_range.clone());
                 }
             } else {
@@ -113,6 +123,7 @@ fn promote_opcode_change_lines(source: &str, ranges: Vec<Range<usize>>) -> Vec<R
                     output.push(clipped);
                 }
             }
+            scan += 1;
         }
     }
 
@@ -146,21 +157,11 @@ pub(crate) fn is_line_directive(line: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace))
 }
 
-/// True if two non-identical smali lines share the same label-stripped
-/// skeleton — the rebuild-noise signature when bytecode-offset changes
-/// renumber every label below without touching real instructions.
-pub(crate) fn lines_are_label_rename(lhs: &str, rhs: &str) -> bool {
-    if lhs == rhs {
-        return false;
-    }
-    label_free_skeleton(lhs) == label_free_skeleton(rhs)
-}
-
 /// Label-colon detection must mirror [`is_label_boundary`] /
 /// [`is_label_char`] so this stays in sync with what
 /// [`collect_ignored_line_ranges`] strips from AST ranges — otherwise the
 /// type-separator colon in `field:Ltype;` would be mistaken for a label.
-fn label_free_skeleton(line: &str) -> String {
+pub(crate) fn label_free_skeleton(line: &str) -> String {
     let bytes = line.as_bytes();
     let trimmed_start = bytes
         .iter()
@@ -256,9 +257,10 @@ pub(crate) fn filter_ignored_ranges(source: &str, ranges: Vec<Range<usize>>) -> 
     }
 
     let mut filtered = Vec::new();
+    let mut ignored_idx = 0usize;
 
     for range in ranges {
-        subtract_ignored_ranges(range, &ignored, &mut filtered);
+        subtract_ignored_ranges(range, &ignored, &mut ignored_idx, &mut filtered);
     }
 
     merge_ranges(filtered)
@@ -267,14 +269,18 @@ pub(crate) fn filter_ignored_ranges(source: &str, ranges: Vec<Range<usize>>) -> 
 fn subtract_ignored_ranges(
     range: Range<usize>,
     ignored_ranges: &[Range<usize>],
+    ignored_idx: &mut usize,
     filtered: &mut Vec<Range<usize>>,
 ) {
     let mut cursor = range.start;
 
-    for ignored in ignored_ranges {
-        if ignored.end <= cursor {
-            continue;
-        }
+    while *ignored_idx < ignored_ranges.len() && ignored_ranges[*ignored_idx].end <= cursor {
+        *ignored_idx += 1;
+    }
+
+    let mut scan = *ignored_idx;
+    while scan < ignored_ranges.len() {
+        let ignored = &ignored_ranges[scan];
         if ignored.start >= range.end {
             break;
         }
@@ -284,9 +290,13 @@ fn subtract_ignored_ranges(
         }
 
         cursor = cursor.max(ignored.end.min(range.end));
+        if ignored.end <= range.end {
+            *ignored_idx = scan + 1;
+        }
         if cursor >= range.end {
             return;
         }
+        scan += 1;
     }
 
     if cursor < range.end {

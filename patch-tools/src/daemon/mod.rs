@@ -75,21 +75,19 @@ async fn write_message<W: AsyncWrite + Unpin, M: Message>(
     writer: &mut W,
     message: &M,
 ) -> Result<()> {
-    let mut bytes = Vec::with_capacity(message.encoded_len());
+    let encoded_len = message.encoded_len();
+    let frame_len =
+        u32::try_from(encoded_len).context("protobuf frame exceeds 4-byte length prefix")?;
+    let mut frame = Vec::with_capacity(4 + encoded_len);
+    frame.extend_from_slice(&frame_len.to_be_bytes());
     message
-        .encode(&mut bytes)
+        .encode(&mut frame)
         .context("failed to encode protobuf message")?;
 
-    let frame_len =
-        u32::try_from(bytes.len()).context("protobuf frame exceeds 4-byte length prefix")?;
     writer
-        .write_u32(frame_len)
+        .write_all(&frame)
         .await
-        .context("failed to write protobuf frame length")?;
-    writer
-        .write_all(&bytes)
-        .await
-        .context("failed to write protobuf frame payload")?;
+        .context("failed to write protobuf frame")?;
     writer
         .flush()
         .await

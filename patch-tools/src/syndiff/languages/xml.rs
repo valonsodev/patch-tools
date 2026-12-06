@@ -1,11 +1,22 @@
+use std::cell::RefCell;
+
 use super::super::syntax_tree::{BuildTreeOptions, SyntaxTree, build_tree};
 
-pub(crate) fn parse(source: &str) -> Option<SyntaxTree<'_>> {
-    let mut parser = tree_sitter::Parser::new();
-    let language = tree_sitter_xml::LANGUAGE_XML.into();
-    parser.set_language(&language).ok()?;
+thread_local! {
+    static XML_PARSER: RefCell<Option<tree_sitter::Parser>> = const { RefCell::new(None) };
+}
 
-    let tree = parser.parse(source, None)?;
+pub(crate) fn parse(source: &str) -> Option<SyntaxTree<'_>> {
+    let tree = XML_PARSER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            let mut parser = tree_sitter::Parser::new();
+            let language = tree_sitter_xml::LANGUAGE_XML.into();
+            parser.set_language(&language).ok()?;
+            *slot = Some(parser);
+        }
+        slot.as_mut()?.parse(source, None)
+    })?;
     if tree.root_node().has_error() {
         return None;
     }
@@ -33,18 +44,10 @@ fn sort_children(
 ) {
     match parent.kind() {
         "STag" | "EmptyElemTag" => {
-            children.sort_by(|lhs, rhs| compare_tag_children(*lhs, *rhs, source));
+            children.sort_by_cached_key(|child| tag_child_sort_key(*child, source));
         }
         _ => {}
     }
-}
-
-fn compare_tag_children(
-    lhs: tree_sitter::Node<'_>,
-    rhs: tree_sitter::Node<'_>,
-    source: &str,
-) -> std::cmp::Ordering {
-    tag_child_sort_key(lhs, source).cmp(&tag_child_sort_key(rhs, source))
 }
 
 fn tag_child_sort_key<'a>(node: tree_sitter::Node<'_>, source: &'a str) -> (u8, &'a str, usize) {
@@ -68,8 +71,8 @@ fn tag_child_sort_key<'a>(node: tree_sitter::Node<'_>, source: &'a str) -> (u8, 
 }
 
 fn attribute_name<'a>(node: tree_sitter::Node<'_>, source: &'a str) -> Option<&'a str> {
-    (0..node.child_count()).find_map(|index| {
-        let child = node.child(index)?;
+    let mut cursor = node.walk();
+    node.children(&mut cursor).find_map(|child| {
         (child.kind() == "Name")
             .then(|| source.get(child.byte_range()))
             .flatten()

@@ -1,13 +1,9 @@
 package dev.valonso.tools.engine.session
 
+import com.android.tools.smali.dexlib2.analysis.reflection.util.ReflectionUtils
 import com.android.tools.smali.dexlib2.iface.Method
+import dev.valonso.tools.engine.method.dexToJavaNameWithNestedClasses
 import dev.valonso.tools.engine.method.javaAccessFlags
-import dev.valonso.tools.engine.method.javaClassName
-import dev.valonso.tools.engine.method.javaParameterTypes
-import dev.valonso.tools.engine.method.javaReturnType
-import dev.valonso.tools.engine.method.javaSignature
-import dev.valonso.tools.engine.method.shortId
-import dev.valonso.tools.engine.method.uniqueId
 
 data class MethodInfo(
     val uniqueId: String,
@@ -24,18 +20,45 @@ data class MethodInfo(
     val javaSignature: String,
 )
 
-fun Method.toMethodInfo(): MethodInfo =
-    MethodInfo(
-        uniqueId = uniqueId,
-        definingClass = definingClass,
-        name = name,
-        returnType = returnType,
-        parameters = parameterTypes.map { it.toString() },
+fun Method.toMethodInfo(): MethodInfo {
+    val defClass = definingClass
+    val methodName = name
+    val retType = returnType
+    val params = parameterTypes.map { it.toString() }
+    val short =
+        buildString {
+            append(methodName)
+            append('(')
+            for (param in params) append(param)
+            append(')')
+            append(retType)
+        }
+    val uid = "$defClass->$short"
+    val clsName = dexToJavaNameWithNestedClasses(defClass)
+    val javaRet = ReflectionUtils.dexToJavaName(retType)
+    val javaParams = params.map(::dexToJavaNameWithNestedClasses)
+    val javaSig =
+        buildString {
+            append(clsName)
+            append('.')
+            append(methodName)
+            append('(')
+            javaParams.joinTo(this, separator = ", ")
+            append(')')
+            append(javaRet)
+        }
+    return MethodInfo(
+        uniqueId = uid,
+        definingClass = defClass,
+        name = methodName,
+        returnType = retType,
+        parameters = params,
         accessFlags = accessFlags,
-        className = javaClassName,
-        javaReturnType = javaReturnType,
-        javaParameterTypes = javaParameterTypes,
+        className = clsName,
+        javaReturnType = javaRet,
+        javaParameterTypes = javaParams,
         javaAccessFlags = javaAccessFlags,
-        shortId = shortId,
-        javaSignature = javaSignature,
+        shortId = short,
+        javaSignature = javaSig,
     )
+}

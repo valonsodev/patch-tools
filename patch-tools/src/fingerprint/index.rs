@@ -1,33 +1,42 @@
-use crate::types::{InstructionFeature, MethodData, MethodSignatureDto};
-use std::collections::{HashMap, HashSet};
+use crate::types::{InstructionFeature, MethodFeaturesDto, MethodInfoDto, MethodSignatureDto};
+use rayon::prelude::*;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use super::tokens::{InstructionToken, feature_to_index_tokens};
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum GeneralFeatureKey {
-    ReturnType(String),
-    AccessFlags(i32),
-    Parameters(Vec<String>),
-}
 
 pub(crate) struct MethodEntry {
     pub method_id: String,
     pub class_type: String,
     pub signature: MethodSignatureDto,
     pub instructions: Vec<InstructionFeature>,
-    pub general_features: HashSet<GeneralFeatureKey>,
-    pub instruction_token_positions: HashMap<InstructionToken, Vec<u32>>,
+    pub instruction_token_positions: FxHashMap<InstructionToken, Vec<u32>>,
 }
 
 pub struct FingerprintIndex {
     pub(crate) methods: Vec<MethodEntry>,
-    pub(crate) method_index_by_id: HashMap<String, usize>,
-    pub(crate) class_method_indices: HashMap<String, Vec<u32>>,
-    pub(crate) general_feature_posting: HashMap<GeneralFeatureKey, Vec<u32>>,
-    pub(crate) instruction_token_posting: HashMap<InstructionToken, Vec<u32>>,
+    pub(crate) method_index_by_id: FxHashMap<String, usize>,
+    pub(crate) class_method_indices: FxHashMap<String, Vec<u32>>,
+    pub(crate) return_type_posting: FxHashMap<String, Vec<u32>>,
+    pub(crate) access_flags_posting: FxHashMap<i32, Vec<u32>>,
+    pub(crate) parameters_posting: FxHashMap<Vec<String>, Vec<u32>>,
+    pub(crate) instruction_token_posting: FxHashMap<InstructionToken, Vec<u32>>,
 }
 
 impl FingerprintIndex {
+    pub fn method_index_by_id(&self, method_id: &str) -> Option<usize> {
+        self.method_index_by_id.get(method_id).copied()
+    }
+
+    pub fn contains_method_id(&self, method_id: &str) -> bool {
+        self.method_index_by_id.contains_key(method_id)
+    }
+
+    pub fn class_method_indices(&self) -> impl Iterator<Item = (&str, &[u32])> {
+        self.class_method_indices
+            .iter()
+            .map(|(class_type, indices)| (class_type.as_str(), indices.as_slice()))
+    }
+
     pub(crate) fn method_by_id(&self, method_id: &str) -> Option<(usize, &MethodEntry)> {
         self.method_index_by_id
             .get(method_id)
@@ -40,71 +49,89 @@ impl FingerprintIndex {
     }
 }
 
-pub fn build_index(methods: Vec<MethodData>) -> FingerprintIndex {
-    let mut method_index_by_id = HashMap::with_capacity(methods.len());
-    let mut class_method_indices: HashMap<String, Vec<u32>> = HashMap::new();
-    let mut indexed_methods = Vec::with_capacity(methods.len());
+pub fn build_index(
+    method_infos: &[MethodInfoDto],
+    method_features: Vec<MethodFeaturesDto>,
+) -> FingerprintIndex {
+    debug_assert_eq!(method_infos.len(), method_features.len());
 
-    for (index, method) in methods.into_iter().enumerate() {
-        // The proto fields are guaranteed populated by `engine_jni::validate_method_data`.
-        let info = method
-            .info
-            .expect("validated method data missing info (must be checked at the JNI boundary)");
-        let features = method
-            .features
-            .expect("validated method data missing features (must be checked at the JNI boundary)");
-        let signature = features.signature.expect(
-            "validated method features missing signature (must be checked at the JNI boundary)",
-        );
-        let method_id = info.unique_id.clone();
-        let class_type = info.defining_class.clone();
-        let index_u32 = u32::try_from(index).expect("method index exceeds u32 range");
-
-        let mut positions_map: HashMap<InstructionToken, Vec<u32>> = HashMap::new();
-        for (instruction_index, feature) in features.instructions.iter().enumerate() {
-            let instruction_index =
-                u32::try_from(instruction_index).expect("instruction index exceeds u32 range");
-            for token in feature_to_index_tokens(feature) {
+    let indexed_methods: Vec<MethodEntry> = method_infos
+        .par_iter()
+        .zip(method_features.into_par_iter())
+        .map(|(info, features)| {
+            // The proto fields are guaranteed populated by `engine_jni::validate_method_data`.
+            let signature = features.signature.expect(
+                "validated method features missing signature (must be checked at the JNI boundary)",
+            );
+            let mut positions_map: FxHashMap<InstructionToken, Vec<u32>> =
+                FxHashMap::with_capacity_and_hasher(features.instructions.len(), FxBuildHasher);
+            for (instruction_index, feature) in features.instructions.iter().enumerate() {
+                let instruction_index =
+                    u32::try_from(instruction_index).expect("instruction index exceeds u32 range");
+                let (base, extra) = feature_to_index_tokens(feature);
                 positions_map
-                    .entry(token)
+                    .entry(base)
                     .or_default()
                     .push(instruction_index);
+                if let Some(token) = extra {
+                    positions_map
+                        .entry(token)
+                        .or_default()
+                        .push(instruction_index);
+                }
             }
-        }
 
-        let mut general_features = HashSet::new();
-        general_features.insert(GeneralFeatureKey::ReturnType(signature.return_type.clone()));
-        general_features.insert(GeneralFeatureKey::AccessFlags(signature.access_flags));
-        general_features.insert(GeneralFeatureKey::Parameters(signature.parameters.clone()));
+            MethodEntry {
+                method_id: info.unique_id.clone(),
+                class_type: info.defining_class.clone(),
+                signature,
+                instructions: features.instructions,
+                instruction_token_positions: positions_map,
+            }
+        })
+        .collect();
 
-        method_index_by_id.insert(method_id.clone(), index);
-        class_method_indices
-            .entry(class_type.clone())
-            .or_default()
-            .push(index_u32);
-        indexed_methods.push(MethodEntry {
-            method_id,
-            class_type,
-            signature,
-            instructions: features.instructions,
-            general_features,
-            instruction_token_positions: positions_map,
-        });
-    }
-
-    let mut general_posting: HashMap<GeneralFeatureKey, Vec<u32>> = HashMap::new();
-    let mut instruction_posting: HashMap<InstructionToken, Vec<u32>> = HashMap::new();
+    let mut method_index_by_id =
+        FxHashMap::with_capacity_and_hasher(indexed_methods.len(), FxBuildHasher);
+    let mut class_method_indices: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+    let mut return_type_posting: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+    let mut access_flags_posting: FxHashMap<i32, Vec<u32>> = FxHashMap::default();
+    let mut parameters_posting: FxHashMap<Vec<String>, Vec<u32>> = FxHashMap::default();
+    let mut instruction_token_posting: FxHashMap<InstructionToken, Vec<u32>> = FxHashMap::default();
 
     for (idx, method) in indexed_methods.iter().enumerate() {
-        let idx = u32::try_from(idx).expect("method index exceeds u32 range");
-        for key in &method.general_features {
-            general_posting.entry(key.clone()).or_default().push(idx);
+        let idx_u32 = u32::try_from(idx).expect("method index exceeds u32 range");
+        method_index_by_id.insert(method.method_id.clone(), idx);
+
+        if let Some(indices) = class_method_indices.get_mut(&method.class_type) {
+            indices.push(idx_u32);
+        } else {
+            class_method_indices.insert(method.class_type.clone(), vec![idx_u32]);
         }
+
+        if let Some(posting) = return_type_posting.get_mut(&method.signature.return_type) {
+            posting.push(idx_u32);
+        } else {
+            return_type_posting.insert(method.signature.return_type.clone(), vec![idx_u32]);
+        }
+
+        access_flags_posting
+            .entry(method.signature.access_flags)
+            .or_default()
+            .push(idx_u32);
+
+        if let Some(posting) = parameters_posting.get_mut(&method.signature.parameters) {
+            posting.push(idx_u32);
+        } else {
+            parameters_posting.insert(method.signature.parameters.clone(), vec![idx_u32]);
+        }
+
         for token in method.instruction_token_positions.keys() {
-            instruction_posting
-                .entry(token.clone())
-                .or_default()
-                .push(idx);
+            if let Some(posting) = instruction_token_posting.get_mut(token) {
+                posting.push(idx_u32);
+            } else {
+                instruction_token_posting.insert(token.clone(), vec![idx_u32]);
+            }
         }
     }
 
@@ -112,7 +139,9 @@ pub fn build_index(methods: Vec<MethodData>) -> FingerprintIndex {
         methods: indexed_methods,
         method_index_by_id,
         class_method_indices,
-        general_feature_posting: general_posting,
-        instruction_token_posting: instruction_posting,
+        return_type_posting,
+        access_flags_posting,
+        parameters_posting,
+        instruction_token_posting,
     }
 }

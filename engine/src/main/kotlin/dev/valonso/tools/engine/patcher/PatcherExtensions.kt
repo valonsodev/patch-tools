@@ -91,7 +91,10 @@ internal fun Patcher.resourceChanges(mainPackageName: String): ResourceChangeSet
             coder.modifiedBinaryResources.forEach { file -> rootPathOf(file)?.let { put(it, file) } }
             // The manifest is not tracked like other files. It is on disk once a patch read or changed it,
             // and whether it changed is settled by comparing it with the original.
-            coder.workingDir.resolve(MANIFEST_PATH).takeIf(File::isFile)?.let { put(ResourcePath(null, MANIFEST_PATH), it) }
+            coder.workingDir
+                .resolve(MANIFEST_PATH)
+                .takeIf(File::isFile)
+                ?.let { put(ResourcePath(null, MANIFEST_PATH), it) }
         }
 
     val deleted =

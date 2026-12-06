@@ -1,6 +1,8 @@
 use crate::types::{ApkIdentity, MethodInfoDto};
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32String};
+use rayon::prelude::*;
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
 fn build_search_haystack(info: &MethodInfoDto) -> String {
@@ -41,7 +43,7 @@ fn build_search_haystack(info: &MethodInfoDto) -> String {
 
 pub fn build_search_index(methods: &[MethodInfoDto]) -> Vec<Utf32String> {
     methods
-        .iter()
+        .par_iter()
         .map(|method| Utf32String::from(build_search_haystack(method)))
         .collect()
 }
@@ -53,7 +55,6 @@ pub fn search_all_apks<'a>(
     query: &str,
     limit: usize,
 ) -> HashMap<String, (usize, Vec<MethodInfoDto>)> {
-    let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
     let pattern = Pattern::new(
         query,
         CaseMatching::Ignore,
@@ -68,20 +69,30 @@ pub fn search_all_apks<'a>(
 
         // Rank by index first, then clone only the survivors — a broad query can
         // match thousands of methods that are discarded by the `limit` truncation.
-        let mut scored: Vec<(u32, usize)> = methods
-            .iter()
-            .zip(haystacks.iter())
+        let mut scored: Vec<(u32, usize)> = haystacks
+            .par_iter()
             .enumerate()
-            .filter_map(|(index, (_, haystack))| {
-                pattern
-                    .score(haystack.slice(..), &mut matcher)
-                    .map(|score| (score, index))
-            })
+            .map_init(
+                || Matcher::new(Config::DEFAULT.match_paths()),
+                |matcher, (index, haystack)| {
+                    pattern
+                        .score(haystack.slice(..), matcher)
+                        .map(|score| (score, index))
+                },
+            )
+            .flatten()
             .collect();
 
-        scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
         let total = scored.len();
-        scored.truncate(limit);
+        if limit == 0 {
+            scored.clear();
+        } else {
+            if limit < scored.len() {
+                scored.select_nth_unstable_by_key(limit, |&(score, idx)| (Reverse(score), idx));
+                scored.truncate(limit);
+            }
+            scored.sort_unstable_by_key(|&(score, idx)| (Reverse(score), idx));
+        }
 
         if !scored.is_empty() {
             let infos: Vec<MethodInfoDto> = scored

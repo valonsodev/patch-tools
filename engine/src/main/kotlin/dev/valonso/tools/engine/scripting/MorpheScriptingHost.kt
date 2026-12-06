@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import java.io.File
+import kotlin.script.experimental.api.CompiledScript
 import kotlin.script.experimental.api.EvaluationResult
 import kotlin.script.experimental.api.ResultValue
 import kotlin.script.experimental.api.ResultWithDiagnostics
@@ -20,7 +21,6 @@ import kotlin.script.experimental.jvm.baseClassLoader
 import kotlin.script.experimental.jvm.jvm
 import kotlin.script.experimental.jvmhost.BasicJvmScriptingHost
 import kotlin.script.experimental.jvmhost.createJvmCompilationConfigurationFromTemplate
-import kotlin.script.experimental.api.CompiledScript
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.measureTime
 
@@ -56,7 +56,11 @@ class MorpheScriptingHost {
      * Cache of compiled scripts keyed by (absolutePath, lastModified).
      * Re-compiles only when the file changes on disk.
      */
-    private data class CacheKey(val path: String, val lastModified: Long)
+    private data class CacheKey(
+        val path: String,
+        val lastModified: Long,
+    )
+
     private val compiledScriptCache = mutableMapOf<CacheKey, CompiledScript>()
 
     /** Background scope for the preload warm-up. SupervisorJob so a preload failure doesn't cancel callers. */
@@ -67,15 +71,16 @@ class MorpheScriptingHost {
      * The first real `evaluateScriptFile` awaits this so it can never collide
      * with a preload still in flight.
      */
-    private val preload: Deferred<Unit> = preloadScope.async {
-        logger.debug { "Preloading BasicJvmScriptingHost..." }
-        runCatching {
-            val execTime = measureTime { evaluate("Unit".toScriptSource()) }
-            logger.debug { "Preloading done in ${execTime.inWholeMilliseconds.milliseconds}" }
-        }.onFailure { exception ->
-            logger.error(exception) { "Preloading BasicJvmScriptingHost failed" }
+    private val preload: Deferred<Unit> =
+        preloadScope.async {
+            logger.debug { "Preloading BasicJvmScriptingHost..." }
+            runCatching {
+                val execTime = measureTime { evaluate("Unit".toScriptSource()) }
+                logger.debug { "Preloading done in ${execTime.inWholeMilliseconds.milliseconds}" }
+            }.onFailure { exception ->
+                logger.error(exception) { "Preloading BasicJvmScriptingHost failed" }
+            }
         }
-    }
 
     private suspend fun compile(script: SourceCode): ResultWithDiagnostics<CompiledScript> =
         scriptingHost.compiler(
@@ -107,42 +112,46 @@ class MorpheScriptingHost {
 
         logger.info { "Evaluating script file: $scriptFilePath" }
         var result: ScriptEvalResult<Any?>
-        val execTime = measureTime {
-            result = try {
-                val cacheKey = CacheKey(scriptFile.absolutePath, scriptFile.lastModified())
-                val cached = compiledScriptCache[cacheKey]
-                if (cached != null) {
-                    logger.debug { "Using cached compiled script for $scriptFilePath" }
-                    processEvalResultAny(evaluateCompiled(cached))
-                } else {
-                    logger.debug { "Compiling script: $scriptFilePath" }
-                    val script = FileScriptSource(scriptFile)
-                    when (val compileResult = compile(script)) {
-                        is ResultWithDiagnostics.Success -> {
-                            // Evict stale entries for this path
-                            compiledScriptCache.keys.removeAll { it.path == scriptFile.absolutePath }
-                            compiledScriptCache[cacheKey] = compileResult.value
-                            processEvalResultAny(evaluateCompiled(compileResult.value))
+        val execTime =
+            measureTime {
+                result =
+                    try {
+                        val cacheKey = CacheKey(scriptFile.absolutePath, scriptFile.lastModified())
+                        val cached = compiledScriptCache[cacheKey]
+                        if (cached != null) {
+                            logger.debug { "Using cached compiled script for $scriptFilePath" }
+                            processEvalResultAny(evaluateCompiled(cached))
+                        } else {
+                            logger.debug { "Compiling script: $scriptFilePath" }
+                            val script = FileScriptSource(scriptFile)
+                            when (val compileResult = compile(script)) {
+                                is ResultWithDiagnostics.Success -> {
+                                    // Evict stale entries for this path
+                                    compiledScriptCache.keys.removeAll { it.path == scriptFile.absolutePath }
+                                    compiledScriptCache[cacheKey] = compileResult.value
+                                    processEvalResultAny(evaluateCompiled(compileResult.value))
+                                }
+
+                                is ResultWithDiagnostics.Failure -> {
+                                    val errors = compileResult.reports.map(::formatDiagnostic)
+                                    val exception = compileResult.reports.firstOrNull { it.exception != null }?.exception
+                                    logger.error { "Script compilation failed:\n${errors.joinToString("\n")}" }
+                                    ScriptEvalResult.Failure(errors, exception)
+                                }
+                            }
                         }
-                        is ResultWithDiagnostics.Failure -> {
-                            val errors = compileResult.reports.map(::formatDiagnostic)
-                            val exception = compileResult.reports.firstOrNull { it.exception != null }?.exception
-                            logger.error { "Script compilation failed:\n${errors.joinToString("\n")}" }
-                            ScriptEvalResult.Failure(errors, exception)
-                        }
+                    } catch (exception: Throwable) {
+                        logger.error(exception) { "Script evaluation threw an unexpected exception" }
+                        ScriptEvalResult.Failure(
+                            errors =
+                                buildList {
+                                    add(exception::class.qualifiedName ?: exception::class.simpleName ?: "Unknown exception")
+                                    exception.message?.takeIf(String::isNotBlank)?.let(::add)
+                                },
+                            exception = exception,
+                        )
                     }
-                }
-            } catch (exception: Throwable) {
-                logger.error(exception) { "Script evaluation threw an unexpected exception" }
-                ScriptEvalResult.Failure(
-                    errors = buildList {
-                        add(exception::class.qualifiedName ?: exception::class.simpleName ?: "Unknown exception")
-                        exception.message?.takeIf(String::isNotBlank)?.let(::add)
-                    },
-                    exception = exception,
-                )
             }
-        }
         logger.info { "Script evaluation finished in ${execTime.inWholeMilliseconds.milliseconds}ms" }
         return result
     }

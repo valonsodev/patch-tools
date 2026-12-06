@@ -25,16 +25,40 @@ fun ClassDef.toSmaliString(): String {
 /**
  * Renders just the class header (directives, interfaces, annotations, fields)
  * without methods. Useful for detecting class-level structural changes.
+ *
+ * Exposes `directMethods` during [ClassDefinition] construction so baksmali's
+ * `<clinit>` static-field detection matches full class output, then hides all
+ * methods during [ClassDefinition.writeTo] so no method bodies are disassembled.
  */
 fun ClassDef.toHeaderSmaliString(): String {
-    val fullSmali = toSmaliString()
-    // baksmali always writes fields before methods. Trim at the first .method directive.
-    val firstMethodIdx = fullSmali.indexOf("\n.method ")
-    return if (firstMethodIdx >= 0) fullSmali.substring(0, firstMethodIdx).trimEnd() else fullSmali.trimEnd()
+    val headerOnly = HeaderOnlyClassDef(this)
+    val classDefinition = ClassDefinition(BaksmaliOptions(), headerOnly)
+    headerOnly.finishConstructor()
+    val stringWriter = StringWriter()
+    val baksmaliWriter = BaksmaliWriter(stringWriter, null)
+    classDefinition.writeTo(baksmaliWriter)
+    return stringWriter.toString().trimEnd()
 }
 
-fun Method.toMethodDefinition(classDef: ClassDef): MethodDefinition? {
-    val classDefinition = classDef.toClassDefinition()
+private class HeaderOnlyClassDef(
+    private val delegate: ClassDef,
+) : ClassDef by delegate {
+    private var inConstructor = true
+
+    fun finishConstructor() {
+        inConstructor = false
+    }
+
+    override fun getDirectMethods(): Iterable<Method> = if (inConstructor) delegate.directMethods else emptyList()
+
+    override fun getVirtualMethods(): Iterable<Method> = emptyList()
+
+    override fun getMethods(): Iterable<Method> = emptyList()
+}
+
+fun Method.toMethodDefinition(classDef: ClassDef): MethodDefinition? = toMethodDefinition(classDef.toClassDefinition())
+
+fun Method.toMethodDefinition(classDefinition: ClassDefinition): MethodDefinition? {
     // Return null if the method has no implementation (abstract, interface, or native methods)
     val impl = implementation ?: return null
     val methodDefinition = MethodDefinition(classDefinition, this, impl)
@@ -47,10 +71,13 @@ fun Method.toMethodDefinition(classDef: ClassDef): MethodDefinition? {
     return methodDefinition
 }
 
-fun Method.toSmaliString(classDef: ClassDef): String? {
+fun Method.toSmaliString(classDef: ClassDef): String? = toSmaliString(classDef.toClassDefinition())
+
+fun Method.toSmaliString(classDefinition: ClassDefinition): String? {
+    val methodDefinition = this.toMethodDefinition(classDefinition) ?: return null
     val stringWriter = StringWriter()
     val baksmaliWriter = BaksmaliWriter(stringWriter, null)
-    this.toMethodDefinition(classDef)?.writeTo(baksmaliWriter) ?: return null
+    methodDefinition.writeTo(baksmaliWriter)
     return stringWriter.toString()
 }
 

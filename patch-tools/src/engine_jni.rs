@@ -7,7 +7,7 @@ use jni::objects::{Global, JByteArray, JObject, JString, JValue};
 use jni::strings::JNIString;
 use jni::{Env, InitArgsBuilder, JavaVM, jni_sig, jni_str};
 use prost::Message;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use tempfile::{Builder, NamedTempFile};
 
 /// Decompressed at startup and written to a tempfile so the JVM can load it
@@ -28,16 +28,14 @@ impl EngineJni {
             .suffix(".jar")
             .tempfile()
             .context("failed to create temp engine JAR")?;
-        let decompressed =
-            zstd::decode_all(ENGINE_JAR_ZST).context("failed to decompress embedded engine JAR")?;
-        engine_jar
-            .as_file_mut()
-            .write_all(&decompressed)
-            .context("failed to write embedded engine JAR")?;
-        engine_jar
-            .as_file_mut()
-            .flush()
-            .context("failed to flush embedded engine JAR")?;
+        {
+            let mut writer = BufWriter::new(engine_jar.as_file_mut());
+            zstd::stream::copy_decode(ENGINE_JAR_ZST, &mut writer)
+                .context("failed to decompress embedded engine JAR")?;
+            writer
+                .flush()
+                .context("failed to flush embedded engine JAR")?;
+        }
 
         let jar = engine_jar.path().display().to_string();
         let classpath = format!("-Djava.class.path={jar}");
@@ -105,7 +103,9 @@ impl EngineJni {
 
     pub fn unload_apk(&self, apk_id: &str) -> Result<()> {
         self.with_env(|env| {
-            let arg = env.new_string(apk_id).context("failed to create Java string")?;
+            let arg = env
+                .new_string(apk_id)
+                .context("failed to create Java string")?;
             env.call_method(
                 &self.facade,
                 jni_str!("unloadApk"),
@@ -126,7 +126,9 @@ impl EngineJni {
 
     pub fn get_method_smali(&self, apk_id: &str, method_id: &str) -> Result<Option<String>> {
         self.with_env(|env| {
-            let apk = env.new_string(apk_id).context("failed to create Java string")?;
+            let apk = env
+                .new_string(apk_id)
+                .context("failed to create Java string")?;
             let method = env
                 .new_string(method_id)
                 .context("failed to create Java string")?;
@@ -148,8 +150,7 @@ impl EngineJni {
         let bytes = self
             .call_bytes_1("getApkMethodDataProto", apk_id)?
             .context("getApkMethodDataProto returned null")?;
-        let method_data =
-            decode_message::<MethodDataList>(&bytes, "deserialize method data list")?;
+        let method_data = decode_message::<MethodDataList>(&bytes, "deserialize method data list")?;
         validate_method_data(&method_data.items)?;
         Ok(method_data.items)
     }
@@ -192,7 +193,9 @@ impl EngineJni {
     /// Call a facade method taking one `String` and returning a `byte[]` (or `null`).
     fn call_bytes_1(&self, method: &str, arg: &str) -> Result<Option<Vec<u8>>> {
         self.with_env(|env| {
-            let arg = env.new_string(arg).context("failed to create Java string")?;
+            let arg = env
+                .new_string(arg)
+                .context("failed to create Java string")?;
             let result = env
                 .call_method(
                     &self.facade,
@@ -210,7 +213,9 @@ impl EngineJni {
     /// Call a facade method taking `(String, int, boolean)` and returning a non-null `byte[]`.
     fn call_bytes_3(&self, method: &str, arg: &str, number: i32, flag: bool) -> Result<Vec<u8>> {
         self.with_env(|env| {
-            let arg = env.new_string(arg).context("failed to create Java string")?;
+            let arg = env
+                .new_string(arg)
+                .context("failed to create Java string")?;
             let result = env
                 .call_method(
                     &self.facade,
